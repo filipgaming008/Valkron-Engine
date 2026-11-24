@@ -31,6 +31,9 @@ struct Renderer::Impl {
 
     VkRenderPass renderPass = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> framebuffers;
+    /// Present-wait semaphores, one per swapchain image, indexed by the
+    /// acquired image index (the presentation engine consumes them per image).
+    std::vector<VkSemaphore> presentDone;
 
     std::filesystem::path vertexShaderPath;
     std::filesystem::path fragmentShaderPath;
@@ -50,6 +53,8 @@ struct Renderer::Impl {
 
     void createFramebuffers();
     void recreateSwapchain(uint32_t width, uint32_t height);
+    void createPresentDone();
+    void destroyPresentDone();
 };
 
 namespace {
@@ -119,6 +124,23 @@ void Renderer::Impl::createFramebuffers() {
     }
 }
 
+void Renderer::Impl::destroyPresentDone() {
+    for (VkSemaphore semaphore : presentDone) {
+        if (semaphore != VK_NULL_HANDLE)
+            vkDestroySemaphore(context.device, semaphore, nullptr);
+    }
+    presentDone.clear();
+}
+
+void Renderer::Impl::createPresentDone() {
+    destroyPresentDone();
+    VkSemaphoreCreateInfo semaphoreInfo{};
+    semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    presentDone.resize(swapchain.views.size(), VK_NULL_HANDLE);
+    for (VkSemaphore& semaphore : presentDone)
+        VLK_VK_CHECK(vkCreateSemaphore(context.device, &semaphoreInfo, nullptr, &semaphore));
+}
+
 /// Rebuilds swapchain + framebuffers (and render pass / demo pipeline when the
 /// color format changed) for a new framebuffer size.
 void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height) {
@@ -139,6 +161,8 @@ void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height) {
         demoPipeline.init(context, renderPass, vertexShaderPath, fragmentShaderPath);
     }
 
+    // Image count may have changed: rebuild the per-image present semaphores.
+    createPresentDone();
     createFramebuffers();
 }
 
@@ -186,6 +210,7 @@ bool Renderer::init(Window& window) {
     impl->demoPipeline.init(impl->context, impl->renderPass, impl->vertexShaderPath, impl->fragmentShaderPath);
 
     // Framebuffers tie the swapchain images to the render pass.
+    impl->createPresentDone();
     impl->createFramebuffers();
 
     impl_ = impl.release();
@@ -210,6 +235,7 @@ void Renderer::shutdown() {
     // device, instance).
     impl.demoPipeline.shutdown(impl.context);
     destroyFramebuffers(impl.context.device, impl.framebuffers);
+    impl.destroyPresentDone();
     if (impl.renderPass != VK_NULL_HANDLE) {
         vkDestroyRenderPass(impl.context.device, impl.renderPass, nullptr);
         impl.renderPass = VK_NULL_HANDLE;
@@ -339,7 +365,7 @@ void Renderer::endFrame() {
     VLK_VK_CHECK(vkEndCommandBuffer(commandBuffer));
 
     // Submit: wait on the acquire semaphore at the color attachment stage,
-    // signal the present semaphore and this frame's in-flight fence.
+    // signal the per-image present semaphore and this frame's in-flight fence.
     VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -349,14 +375,14 @@ void Renderer::endFrame() {
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &commandBuffer;
     submitInfo.signalSemaphoreCount = 1;
-    submitInfo.pSignalSemaphores = &impl.frames.renderFinished[frame];
+    submitInfo.pSignalSemaphores = &impl.presentDone[impl.currentImageIndex];
     VLK_VK_CHECK(vkQueueSubmit(impl.context.graphicsQueue, 1, &submitInfo, impl.frames.inFlight[frame]));
 
     // Present.
     VkPresentInfoKHR presentInfo{};
     presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     presentInfo.waitSemaphoreCount = 1;
-    presentInfo.pWaitSemaphores = &impl.frames.renderFinished[frame];
+    presentInfo.pWaitSemaphores = &impl.presentDone[impl.currentImageIndex];
     presentInfo.swapchainCount = 1;
     presentInfo.pSwapchains = &impl.swapchain.handle;
     presentInfo.pImageIndices = &impl.currentImageIndex;

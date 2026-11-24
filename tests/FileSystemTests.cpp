@@ -74,9 +74,9 @@ TEST(FileSystem, ReadWriteBytes) {
 TEST(FileSystem, PathsResolve) {
     Paths::setBase("/opt/vlk");
     const std::filesystem::path p = Paths::assetPath("shaders/tri.spv");
-    EXPECT_EQ(p.string(), "/opt/vlk/shaders/tri.spv");
+    EXPECT_EQ(p.string(), "/opt/vlk/assets/shaders/tri.spv");
     EXPECT_TRUE(Paths::isInitialized());
 
     Paths::setBase("");
-    EXPECT_EQ(Paths::assetPath("x.json").string(), "x.json");
+    EXPECT_EQ(Paths::assetPath("x.json").string(), "assets/x.json");
 }

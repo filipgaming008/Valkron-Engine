@@ -28,7 +28,6 @@ void FrameResources::init(const Context& context) {
 
     for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
         VLK_VK_CHECK(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &imageAvailable[frame]));
-        VLK_VK_CHECK(vkCreateSemaphore(device, &semaphoreInfo, nullptr, &renderFinished[frame]));
         VLK_VK_CHECK(vkCreateFence(device, &fenceInfo, nullptr, &inFlight[frame]));
     }
 }
@@ -37,13 +36,10 @@ void FrameResources::shutdown(const Context& context) {
     for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
         if (imageAvailable[frame] != VK_NULL_HANDLE)
             vkDestroySemaphore(context.device, imageAvailable[frame], nullptr);
-        if (renderFinished[frame] != VK_NULL_HANDLE)
-            vkDestroySemaphore(context.device, renderFinished[frame], nullptr);
         if (inFlight[frame] != VK_NULL_HANDLE)
             vkDestroyFence(context.device, inFlight[frame], nullptr);
     }
     imageAvailable.fill(VK_NULL_HANDLE);
-    renderFinished.fill(VK_NULL_HANDLE);
     inFlight.fill(VK_NULL_HANDLE);
 
     // Command buffers are freed along with their pool.

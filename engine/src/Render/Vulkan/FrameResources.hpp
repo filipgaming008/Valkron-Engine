@@ -3,6 +3,7 @@
 #include "Context.hpp"
 
 #include <array>
+#include <vector>
 
 namespace vlk {
 namespace render {
@@ -12,9 +13,13 @@ namespace render {
 inline constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 2;
 
 /// Per-frame command recording and synchronization primitives: a resettable
-/// command pool with one primary command buffer per frame in flight, plus
-/// acquire/present semaphores and an in-flight fence (created signaled so the
+/// command pool with one primary command buffer per frame in flight, plus an
+/// acquire semaphore and in-flight fence per frame (created signaled so the
 /// first frame does not block).
+///
+/// NOTE: the "render finished" (present-wait) semaphore is NOT per frame — it
+/// must be per swapchain image (owned by Renderer::Impl as presentDone) since
+/// the presentation engine consumes it per acquired image index.
 struct FrameResources {
     void init(const Context& context);
     void shutdown(const Context& context);
@@ -22,7 +27,6 @@ struct FrameResources {
     VkCommandPool commandPool = VK_NULL_HANDLE;
     std::array<VkCommandBuffer, MAX_FRAMES_IN_FLIGHT> commandBuffers{};
     std::array<VkSemaphore, MAX_FRAMES_IN_FLIGHT> imageAvailable{};
-    std::array<VkSemaphore, MAX_FRAMES_IN_FLIGHT> renderFinished{};
     std::array<VkFence, MAX_FRAMES_IN_FLIGHT> inFlight{};
 };
 

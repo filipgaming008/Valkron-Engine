@@ -73,7 +73,8 @@ const std::filesystem::path& Paths::base() {
 std::filesystem::path Paths::assetPath(std::string_view relative) {
     if (basePath().empty())
         VLK_LOG_WARN("Paths not initialized; resolving '{}' relative to cwd", relative);
-    return basePath() / std::filesystem::path(normalized(relative));
+    // All engine and app assets live under <base>/assets.
+    return basePath() / "assets" / std::filesystem::path(normalized(relative));
 }
 
 bool Paths::isInitialized() {
