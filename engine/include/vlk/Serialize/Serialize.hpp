@@ -2,7 +2,10 @@
 
 #include "vlk/Core/Defines.hpp"
 
+#include <glm/glm.hpp>
+
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <string>
@@ -171,6 +174,39 @@ template <typename T>
 concept VectorType = requires(T& v) { typename T::value_type; v.emplace_back(); v.clear(); } &&
                      std::same_as<typename T::value_type&, typename T::value_type&>;
 
+// GLM vector/quat support: serialized as arrays [x, y, z, ...].
+template <typename T>
+concept GlmVectorType = requires {
+    typename T::value_type;
+} && requires(T& v) {
+    { v.x } -> std::convertible_to<typename T::value_type&>;
+    { v.y } -> std::convertible_to<typename T::value_type&>;
+    { v.z } -> std::convertible_to<typename T::value_type&>;
+} && std::is_floating_point_v<typename T::value_type>;
+
+template <typename T>
+void serializeGlmVector(SerializeNode& node, T& v, bool saving) {
+    using ValueType = typename T::value_type;
+    constexpr int componentCount = sizeof(T) / sizeof(ValueType);
+    if (saving) {
+        node.makeArray();
+        ValueType components[componentCount];
+        std::memcpy(components, &v, sizeof(T));
+        for (int i = 0; i < componentCount; ++i)
+            node.push(static_cast<double>(components[i]));
+    } else {
+        if (!node.isArray() || node.size() < componentCount)
+            return;
+        ValueType components[componentCount]{};
+        for (int i = 0; i < componentCount; ++i) {
+            const SerializeNode* child = node.at(static_cast<size_t>(i));
+            if (child && child->isNumber())
+                components[i] = static_cast<ValueType>(child->asFloat());
+        }
+        std::memcpy(&v, components, sizeof(T));
+    }
+}
+
 template <typename T>
 void writeScalar(SerializeNode& node, const T& v) {
     if constexpr (std::is_same_v<T, bool>)
@@ -220,6 +256,8 @@ void serializeValue(SerializeNode& node, T& value, Serializer& s, bool saving) {
     } else if constexpr (HasVlkSerialize<T>) {
         Serializer sub(node, saving);
         value.vlkSerialize(sub);
+    } else if constexpr (GlmVectorType<T>) {
+        serializeGlmVector(node, value, saving);
     } else if constexpr (VectorType<T>) {
         if (saving) {
             node.makeArray();
