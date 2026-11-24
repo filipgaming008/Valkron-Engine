@@ -20,5 +20,13 @@ else()
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -DNDEBUG")
 endif()
 
+# Tests
+option(VALKRON_BUILD_TESTS "Build Valkron tests" OFF)
+if(VALKRON_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(Valkron/vendor/googletest)
+    add_subdirectory(Tests)
+endif()
+
 add_subdirectory(Valkron)
 add_subdirectory(App)

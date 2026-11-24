@@ -18,30 +18,30 @@ namespace Valkron {
         VALKRON_CORE_ASSERT(!vertexSource.empty(), "Vertex shader source is empty");
         VALKRON_CORE_ASSERT(!fragmentSource.empty(), "Fragment shader source is empty");
 
-        unsigned int vertexShader = compileShader(GL_VERTEX_SHADER, vertexSource);
-        unsigned int fragmentShader = compileShader(GL_FRAGMENT_SHADER, fragmentSource);
+        RendererId vertexShader = compileShader(static_cast<RendererId>(GL_VERTEX_SHADER), vertexSource);
+        RendererId fragmentShader = compileShader(static_cast<RendererId>(GL_FRAGMENT_SHADER), fragmentSource);
 
-        m_programID = glCreateProgram();
+        m_programID = static_cast<RendererId>(glCreateProgram());
         VALKRON_CORE_ASSERT(m_programID != 0, "Failed to create shader program");
-        glAttachShader(m_programID, vertexShader);
-        glAttachShader(m_programID, fragmentShader);
-        glLinkProgram(m_programID);
+        glAttachShader(static_cast<GLuint>(m_programID), static_cast<GLuint>(vertexShader));
+        glAttachShader(static_cast<GLuint>(m_programID), static_cast<GLuint>(fragmentShader));
+        glLinkProgram(static_cast<GLuint>(m_programID));
         checkProgramLink(m_programID);
 
-        glDeleteShader(vertexShader);
-        glDeleteShader(fragmentShader);
+        glDeleteShader(static_cast<GLuint>(vertexShader));
+        glDeleteShader(static_cast<GLuint>(fragmentShader));
     }
 
     Shader::~Shader() {
         if (m_programID != 0) {
-            glDeleteProgram(m_programID);
+            glDeleteProgram(static_cast<GLuint>(m_programID));
             m_programID = 0;
         }
     }
 
     void Shader::bind() const {
         VALKRON_CORE_ASSERT(m_programID != 0, "Attempted to bind invalid shader program");
-        glUseProgram(m_programID);
+        glUseProgram(static_cast<GLuint>(m_programID));
     }
 
     void Shader::unbind() const {
@@ -94,9 +94,9 @@ namespace Valkron {
         return stream.str();
     }
 
-    unsigned int Shader::compileShader(unsigned int type, const std::string& source) {
+    RendererId Shader::compileShader(RendererId type, const std::string& source) {
         VALKRON_CORE_ASSERT(!source.empty(), "Cannot compile shader from empty source");
-        unsigned int shader = glCreateShader(type);
+        GLuint shader = glCreateShader(static_cast<GLenum>(type));
         VALKRON_CORE_ASSERT(shader != 0, "Failed to create shader object");
         const char* sourceCStr = source.c_str();
         glShaderSource(shader, 1, &sourceCStr, nullptr);
@@ -114,25 +114,26 @@ namespace Valkron {
             VALKRON_CORE_ASSERT(false, "Shader compilation failed");
         }
 
-        return shader;
+        return static_cast<RendererId>(shader);
     }
 
-    void Shader::checkProgramLink(unsigned int programID) {
+    void Shader::checkProgramLink(RendererId programID) {
         VALKRON_CORE_ASSERT(programID != 0, "Invalid shader program ID passed to link check");
+        GLuint glProgram = static_cast<GLuint>(programID);
         int success = 0;
-        glGetProgramiv(programID, GL_LINK_STATUS, &success);
+        glGetProgramiv(glProgram, GL_LINK_STATUS, &success);
         if (!success) {
             int logLength = 0;
-            glGetProgramiv(programID, GL_INFO_LOG_LENGTH, &logLength);
+            glGetProgramiv(glProgram, GL_INFO_LOG_LENGTH, &logLength);
             std::vector<char> infoLog(static_cast<std::size_t>(logLength));
-            glGetProgramInfoLog(programID, logLength, nullptr, infoLog.data());
+            glGetProgramInfoLog(glProgram, logLength, nullptr, infoLog.data());
             LOG_ERROR("Shader program link failed: " + std::string(infoLog.begin(), infoLog.end()));
             VALKRON_CORE_ASSERT(false, "Shader program link failed");
         }
     }
 
     int Shader::getUniformLocation(const std::string& name) const {
-        return glGetUniformLocation(m_programID, name.c_str());
+        return glGetUniformLocation(static_cast<GLuint>(m_programID), name.c_str());
     }
 
 }

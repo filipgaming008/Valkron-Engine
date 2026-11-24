@@ -1,10 +1,10 @@
 #include "Renderer/RenderCommand.hpp"
-#include "Renderer/API/OpenGLRendererAPI.hpp"
+#include "Renderer/API/RendererAPI.hpp"
 #include "Core/Log.hpp"
 
 namespace Valkron {
 
-    std::unique_ptr<RendererAPI> RenderCommand::s_rendererAPI = std::make_unique<OpenGLRendererAPI>();
+    std::unique_ptr<RendererAPI> RenderCommand::s_rendererAPI = RendererAPI::Create(RendererAPI::getAPI());
 
     void RenderCommand::init() {
         VALKRON_CORE_ASSERT(s_rendererAPI != nullptr, "Renderer API backend is not initialized");
@@ -31,42 +31,42 @@ namespace Valkron {
         s_rendererAPI->setDepthTest(enabled);
     }
 
-    void RenderCommand::useShader(GLuint shaderID) {
+    void RenderCommand::useShader(RendererId shaderID) {
         VALKRON_CORE_ASSERT(s_rendererAPI != nullptr, "Renderer API backend is not initialized");
         s_rendererAPI->useShader(shaderID);
     }
 
-    void RenderCommand::bindVertexArray(GLuint vaoID) {
+    void RenderCommand::bindVertexArray(RendererId vaoID) {
         VALKRON_CORE_ASSERT(s_rendererAPI != nullptr, "Renderer API backend is not initialized");
         s_rendererAPI->bindVertexArray(vaoID);
     }
 
-    void RenderCommand::bindTexture(GLuint textureID, GLuint slot) {
+    void RenderCommand::bindTexture(RendererId textureID, uint32_t slot) {
         VALKRON_CORE_ASSERT(s_rendererAPI != nullptr, "Renderer API backend is not initialized");
         s_rendererAPI->bindTexture(textureID, slot);
     }
 
-    void RenderCommand::drawIndexed(GLuint indexBufferID, GLuint indexCount) {
+    void RenderCommand::drawIndexed(RendererId indexBufferID, uint32_t indexCount) {
         VALKRON_CORE_ASSERT(s_rendererAPI != nullptr, "Renderer API backend is not initialized");
         s_rendererAPI->drawIndexed(indexBufferID, indexCount);
     }
 
-    void RenderCommand::setUniformMat4(GLuint shaderID, const std::string& name, const glm::mat4& matrix) {
+    void RenderCommand::setUniformMat4(RendererId shaderID, const std::string& name, const glm::mat4& matrix) {
         VALKRON_CORE_ASSERT(s_rendererAPI != nullptr, "Renderer API backend is not initialized");
         s_rendererAPI->setUniformMat4(shaderID, name, matrix);
     }
 
-    void RenderCommand::setUniformVec4(GLuint shaderID, const std::string& name, const glm::vec4& vector) {
+    void RenderCommand::setUniformVec4(RendererId shaderID, const std::string& name, const glm::vec4& vector) {
         VALKRON_CORE_ASSERT(s_rendererAPI != nullptr, "Renderer API backend is not initialized");
         s_rendererAPI->setUniformVec4(shaderID, name, vector);
     }
 
-    void RenderCommand::setUniformFloat(GLuint shaderID, const std::string& name, float value) {
+    void RenderCommand::setUniformFloat(RendererId shaderID, const std::string& name, float value) {
         VALKRON_CORE_ASSERT(s_rendererAPI != nullptr, "Renderer API backend is not initialized");
         s_rendererAPI->setUniformFloat(shaderID, name, value);
     }
 
-    void RenderCommand::setUniformInt(GLuint shaderID, const std::string& name, int value) {
+    void RenderCommand::setUniformInt(RendererId shaderID, const std::string& name, int value) {
         VALKRON_CORE_ASSERT(s_rendererAPI != nullptr, "Renderer API backend is not initialized");
         s_rendererAPI->setUniformInt(shaderID, name, value);
     }

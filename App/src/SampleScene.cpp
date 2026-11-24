@@ -7,7 +7,7 @@ namespace Valkron::Sample {
 
     TriangleRenderableComponent::TriangleRenderableComponent() = default;
 
-    void TriangleRenderableComponent::onAttach(Entity& /*entity*/) {
+    void TriangleRenderableComponent::onAttach(Entity&) {
         const float vertices[] = {
             -0.5f, -0.5f, 0.0f,  1.0f, 0.0f, 0.0f,
              0.5f, -0.5f, 0.0f,  0.0f, 1.0f, 0.0f,
@@ -27,7 +27,7 @@ namespace Valkron::Sample {
         m_shader = std::make_unique<Shader>("shaders/textured.vert", "shaders/textured.frag");
     }
 
-    void TriangleRenderableComponent::onDetach(Entity& /*entity*/) {
+    void TriangleRenderableComponent::onDetach(Entity&) {
         m_vertexArray.reset();
         m_vertexBuffer.reset();
         m_indexBuffer.reset();
@@ -39,21 +39,19 @@ namespace Valkron::Sample {
             return;
         }
 
-        Renderer::submit([this]() {
-            RenderCommand::setDepthTest(false);
-            m_shader->bind();
+        RenderCommand::setDepthTest(false);
+        m_shader->bind();
 
-            const glm::mat4 model = glm::mat4(1.0f);
-            const glm::mat4 view = glm::mat4(1.0f);
-            const glm::mat4 projection = glm::ortho(-1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f);
+        const glm::mat4 model = glm::mat4(1.0f);
+        const glm::mat4 view = glm::mat4(1.0f);
+        const glm::mat4 projection = glm::ortho(-1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f);
 
-            m_shader->setMat4("u_Model", glm::value_ptr(model));
-            m_shader->setMat4("u_View", glm::value_ptr(view));
-            m_shader->setMat4("u_Projection", glm::value_ptr(projection));
+        m_shader->setMat4("u_Model", glm::value_ptr(model));
+        m_shader->setMat4("u_View", glm::value_ptr(view));
+        m_shader->setMat4("u_Projection", glm::value_ptr(projection));
 
-            RenderCommand::bindVertexArray(m_vertexArray->getID());
-            RenderCommand::drawIndexed(m_indexBuffer->getID(), m_indexBuffer->getCount());
-        });
+        RenderCommand::bindVertexArray(m_vertexArray->getID());
+        RenderCommand::drawIndexed(m_indexBuffer->getID(), m_indexBuffer->getCount());
     }
 
     void TriangleScriptComponent::onAwake() {

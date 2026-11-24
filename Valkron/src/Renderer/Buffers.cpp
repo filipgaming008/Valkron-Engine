@@ -8,18 +8,19 @@ namespace Valkron {
         VALKRON_CORE_ASSERT(data != nullptr, "VertexBuffer data pointer must not be null");
         VALKRON_CORE_ASSERT(size > 0, "VertexBuffer size must be greater than zero");
 
-        glGenBuffers(1, &m_rendererID);
+        glGenBuffers(1, reinterpret_cast<GLuint*>(&m_rendererID));
         VALKRON_CORE_ASSERT(m_rendererID != 0, "Failed to generate VertexBuffer ID");
-        glBindBuffer(GL_ARRAY_BUFFER, m_rendererID);
+        glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(m_rendererID));
         glBufferData(GL_ARRAY_BUFFER, size, data, GL_STATIC_DRAW);
     }
 
     VertexBuffer::~VertexBuffer() {
-        glDeleteBuffers(1, &m_rendererID);
+        GLuint id = static_cast<GLuint>(m_rendererID);
+        glDeleteBuffers(1, &id);
     }
 
     void VertexBuffer::bind() const {
-        glBindBuffer(GL_ARRAY_BUFFER, m_rendererID);
+        glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(m_rendererID));
     }
 
     void VertexBuffer::unbind() const {
@@ -31,18 +32,19 @@ namespace Valkron {
         VALKRON_CORE_ASSERT(data != nullptr, "IndexBuffer data pointer must not be null");
         VALKRON_CORE_ASSERT(count > 0, "IndexBuffer count must be greater than zero");
 
-        glGenBuffers(1, &m_rendererID);
+        glGenBuffers(1, reinterpret_cast<GLuint*>(&m_rendererID));
         VALKRON_CORE_ASSERT(m_rendererID != 0, "Failed to generate IndexBuffer ID");
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_rendererID);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLuint>(m_rendererID));
         glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(count * sizeof(unsigned int)), data, GL_STATIC_DRAW);
     }
 
     IndexBuffer::~IndexBuffer() {
-        glDeleteBuffers(1, &m_rendererID);
+        GLuint id = static_cast<GLuint>(m_rendererID);
+        glDeleteBuffers(1, &id);
     }
 
     void IndexBuffer::bind() const {
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_rendererID);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLuint>(m_rendererID));
     }
 
     void IndexBuffer::unbind() const {
@@ -50,16 +52,17 @@ namespace Valkron {
     }
 
     VertexArray::VertexArray() {
-        glGenVertexArrays(1, &m_rendererID);
+        glGenVertexArrays(1, reinterpret_cast<GLuint*>(&m_rendererID));
         VALKRON_CORE_ASSERT(m_rendererID != 0, "Failed to generate VertexArray ID");
     }
 
     VertexArray::~VertexArray() {
-        glDeleteVertexArrays(1, &m_rendererID);
+        GLuint id = static_cast<GLuint>(m_rendererID);
+        glDeleteVertexArrays(1, &id);
     }
 
     void VertexArray::bind() const {
-        glBindVertexArray(m_rendererID);
+        glBindVertexArray(static_cast<GLuint>(m_rendererID));
     }
 
     void VertexArray::unbind() const {
@@ -92,12 +95,13 @@ namespace Valkron {
     }
 
     DepthBuffer::DepthBuffer() {
-        glGenRenderbuffers(1, &m_rendererID);
+        glGenRenderbuffers(1, reinterpret_cast<GLuint*>(&m_rendererID));
         VALKRON_CORE_ASSERT(m_rendererID != 0, "Failed to generate DepthBuffer ID");
     }
 
     DepthBuffer::~DepthBuffer() {
-        glDeleteRenderbuffers(1, &m_rendererID);
+        GLuint id = static_cast<GLuint>(m_rendererID);
+        glDeleteRenderbuffers(1, &id);
     }
 
     void DepthBuffer::bind() const {
@@ -116,42 +120,61 @@ namespace Valkron {
     }
 
     FrameBuffer::FrameBuffer() {
-        glGenFramebuffers(1, &m_rendererID);
+        glGenFramebuffers(1, reinterpret_cast<GLuint*>(&m_rendererID));
         VALKRON_CORE_ASSERT(m_rendererID != 0, "Failed to generate FrameBuffer ID");
     }
 
     FrameBuffer::~FrameBuffer() {
-        glDeleteFramebuffers(1, &m_rendererID);
+        GLuint id = static_cast<GLuint>(m_rendererID);
+        glDeleteFramebuffers(1, &id);
     }
 
-    void FrameBuffer::bind(unsigned int target) const {
+    void FrameBuffer::bind(FramebufferTarget target) const {
         VALKRON_CORE_ASSERT(m_rendererID != 0, "Attempted to bind invalid FrameBuffer");
-        glBindFramebuffer(target, m_rendererID);
+        GLenum glTarget = GL_FRAMEBUFFER;
+        switch (target) {
+            case FramebufferTarget::Read:    glTarget = GL_READ_FRAMEBUFFER; break;
+            case FramebufferTarget::Draw:    glTarget = GL_DRAW_FRAMEBUFFER; break;
+            case FramebufferTarget::ReadDraw: glTarget = GL_FRAMEBUFFER;     break;
+        }
+        glBindFramebuffer(glTarget, static_cast<GLuint>(m_rendererID));
     }
 
     void FrameBuffer::unbind() const {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
-    void FrameBuffer::attachColorTexture(unsigned int textureID, unsigned int attachment) const {
+    void FrameBuffer::attachColorTexture(RendererId textureID, ColorAttachment attachment) const {
         VALKRON_CORE_ASSERT(textureID != 0, "Cannot attach invalid color texture ID to FrameBuffer");
-        glFramebufferTexture2D(GL_FRAMEBUFFER, attachment, GL_TEXTURE_2D, textureID, 0);
+        GLenum glAttachment = GL_COLOR_ATTACHMENT0;
+        switch (attachment) {
+            case ColorAttachment::Color0: glAttachment = GL_COLOR_ATTACHMENT0; break;
+            case ColorAttachment::Color1: glAttachment = GL_COLOR_ATTACHMENT1; break;
+            case ColorAttachment::Color2: glAttachment = GL_COLOR_ATTACHMENT2; break;
+            case ColorAttachment::Color3: glAttachment = GL_COLOR_ATTACHMENT3; break;
+        }
+        glFramebufferTexture2D(GL_FRAMEBUFFER, glAttachment, GL_TEXTURE_2D, static_cast<GLuint>(textureID), 0);
     }
 
-    void FrameBuffer::attachDepthBuffer(unsigned int depthBufferID) const {
+    void FrameBuffer::attachDepthBuffer(RendererId depthBufferID) const {
         VALKRON_CORE_ASSERT(depthBufferID != 0, "Cannot attach invalid depth buffer ID to FrameBuffer");
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depthBufferID);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, static_cast<GLuint>(depthBufferID));
     }
 
     bool FrameBuffer::isComplete() const {
         return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
     }
 
-    void FrameBuffer::blitToDefault(int srcWidth, int srcHeight, int dstWidth, int dstHeight, unsigned int mask) const {
+    void FrameBuffer::blitToDefault(int srcWidth, int srcHeight, int dstWidth, int dstHeight, uint32_t maskBits) const {
         VALKRON_CORE_ASSERT(srcWidth > 0 && srcHeight > 0, "Source framebuffer size must be positive");
         VALKRON_CORE_ASSERT(dstWidth > 0 && dstHeight > 0, "Destination framebuffer size must be positive");
 
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, m_rendererID);
+        GLbitfield mask = 0;
+        if (maskBits & static_cast<uint32_t>(BufferBit::Color))   mask |= GL_COLOR_BUFFER_BIT;
+        if (maskBits & static_cast<uint32_t>(BufferBit::Depth))   mask |= GL_DEPTH_BUFFER_BIT;
+        if (maskBits & static_cast<uint32_t>(BufferBit::Stencil)) mask |= GL_STENCIL_BUFFER_BIT;
+
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(m_rendererID));
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glBlitFramebuffer(0, 0, srcWidth, srcHeight, 0, 0, dstWidth, dstHeight, mask, GL_LINEAR);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);

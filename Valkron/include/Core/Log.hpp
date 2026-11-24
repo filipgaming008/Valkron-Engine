@@ -2,14 +2,12 @@
 
 #include <cassert>
 
-// Auto-detect source: Engine or App
 #ifdef VALKRON_BUILD_ENGINE
     #define VALKRON_LOG_SOURCE "Valkron"
 #else
     #define VALKRON_LOG_SOURCE "App"
 #endif
 
-// Logging macros — compiled out in release (NDEBUG)
 #ifdef NDEBUG
     #define LOG_INFO(msg)  ((void)0)
     #define LOG_WARN(msg)  ((void)0)

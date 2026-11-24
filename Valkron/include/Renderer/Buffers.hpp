@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Core/Core.hpp"
+#include "Renderer/API/RendererAPI.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -64,8 +66,10 @@ namespace Valkron {
             void bind() const;
             void unbind() const;
 
+            RendererId getID() const { return m_rendererID; }
+
         private:
-            unsigned int m_rendererID = 0;
+            RendererId m_rendererID = 0;
     };
 
     class VALKRON_API IndexBuffer {
@@ -77,10 +81,10 @@ namespace Valkron {
             void unbind() const;
 
             unsigned int getCount() const { return m_count; }
-            unsigned int getID() const { return m_rendererID; }
+            RendererId getID() const { return m_rendererID; }
 
         private:
-            unsigned int m_rendererID = 0;
+            RendererId m_rendererID = 0;
             unsigned int m_count = 0;
     };
 
@@ -93,10 +97,10 @@ namespace Valkron {
             void unbind() const;
             void addBuffer(const VertexBuffer& vertexBuffer, const VertexLayout& layout);
 
-            unsigned int getID() const { return m_rendererID; }
+            RendererId getID() const { return m_rendererID; }
 
         private:
-            unsigned int m_rendererID = 0;
+            RendererId m_rendererID = 0;
     };
 
     class VALKRON_API DepthBuffer {
@@ -108,10 +112,10 @@ namespace Valkron {
             void unbind() const;
             void allocateStorage(int width, int height);
 
-            unsigned int getID() const { return m_rendererID; }
+            RendererId getID() const { return m_rendererID; }
 
         private:
-            unsigned int m_rendererID = 0;
+            RendererId m_rendererID = 0;
     };
 
     class VALKRON_API FrameBuffer {
@@ -119,17 +123,17 @@ namespace Valkron {
             FrameBuffer();
             ~FrameBuffer();
 
-            void bind(unsigned int target = 0x8D40) const;
+            void bind(FramebufferTarget target = FramebufferTarget::ReadDraw) const;
             void unbind() const;
-            void attachColorTexture(unsigned int textureID, unsigned int attachment = 0x8CE0) const;
-            void attachDepthBuffer(unsigned int depthBufferID) const;
+            void attachColorTexture(RendererId textureID, ColorAttachment attachment = ColorAttachment::Color0) const;
+            void attachDepthBuffer(RendererId depthBufferID) const;
             bool isComplete() const;
-            void blitToDefault(int srcWidth, int srcHeight, int dstWidth, int dstHeight, unsigned int mask = 0x00004000) const;
+            void blitToDefault(int srcWidth, int srcHeight, int dstWidth, int dstHeight, uint32_t maskBits = static_cast<uint32_t>(BufferBit::Color)) const;
 
-            unsigned int getID() const { return m_rendererID; }
+            RendererId getID() const { return m_rendererID; }
 
         private:
-            unsigned int m_rendererID = 0;
+            RendererId m_rendererID = 0;
     };
 
 }

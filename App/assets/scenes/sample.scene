@@ -1,0 +1,10 @@
+# Valkron sample scene manifest
+# Format: line-based, '#' is a comment.
+#   name <SceneName>
+#   entity <TypeName> <EntityName>
+
+name SampleScene
+
+entity Camera            MainCamera
+entity Cube              CubeOne
+entity DirectionalLight  SunLight

@@ -81,13 +81,14 @@ namespace Valkron {
     }
 
     Texture::Texture() {
-        glGenTextures(1, &m_textureID);
+        glGenTextures(1, reinterpret_cast<GLuint*>(&m_textureID));
         VALKRON_CORE_ASSERT(m_textureID != 0, "Failed to generate OpenGL texture ID");
     }
 
     Texture::~Texture() {
         if (m_textureID != 0) {
-            glDeleteTextures(1, &m_textureID);
+            GLuint id = static_cast<GLuint>(m_textureID);
+            glDeleteTextures(1, &id);
             m_textureID = 0;
         }
     }
@@ -160,7 +161,7 @@ namespace Valkron {
     void Texture::bind(unsigned int slot) const {
         VALKRON_CORE_ASSERT(m_textureID != 0, "Attempted to bind invalid texture object");
         glActiveTexture(GL_TEXTURE0 + slot);
-        glBindTexture(GL_TEXTURE_2D, m_textureID);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(m_textureID));
     }
 
     void Texture::unbind() const {

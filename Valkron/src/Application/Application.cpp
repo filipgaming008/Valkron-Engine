@@ -1,9 +1,13 @@
 #include "Application/Application.hpp"
+#include "Engine/Engine.hpp"
+#include "Scene/SceneManager.hpp"
 #include "Renderer/Renderer.hpp"
 
 namespace Valkron {
 
     Application::Application() {
+        Engine::Init();
+
         m_window = std::make_unique<Window>();
         VALKRON_CORE_ASSERT(m_window != nullptr, "Failed to allocate Window object");
         VALKRON_CORE_ASSERT(m_window->getWindow() != nullptr, "Window initialization failed");
@@ -19,7 +23,7 @@ namespace Valkron {
         glfwGetFramebufferSize(m_window->getWindow(), &width, &height);
         Renderer::onWindowResize(width, height);
 
-        m_scene = std::make_unique<Scene>();
+        m_sceneManager.loadEmpty("Default");
 
         LOG_DEBUG("Application Created!");
     }
@@ -54,16 +58,22 @@ namespace Valkron {
 
             onUpdate(deltaTime);
             updateLayers(deltaTime);
-            if (m_scene) {
-                m_scene->update(deltaTime);
+            m_sceneManager.update(deltaTime);
+
+            m_fixedAccumulator += deltaTime;
+            while (m_fixedAccumulator >= m_fixedTimestep) {
+                m_sceneManager.fixedUpdate(m_fixedTimestep);
+                m_fixedAccumulator -= m_fixedTimestep;
             }
+
+            m_sceneManager.lateUpdate(deltaTime);
+            m_sceneManager.updateActiveCamera();
+            m_sceneManager.updateActiveLights();
 
             Renderer::beginFrame();
             onRender();
             renderLayers();
-            if (m_scene) {
-                m_scene->render();
-            }
+            m_sceneManager.render();
             Renderer::endFrame();
 
             m_window->Update();
@@ -86,6 +96,8 @@ namespace Valkron {
             LOG_INFO("Window resized to " + std::to_string(resizeEvent.width) + "x" + std::to_string(resizeEvent.height));
             onWindowResize(resizeEvent.width, resizeEvent.height);
         }
+
+        m_sceneManager.onEvent(event);
     }
 
     void Application::onWindowResize(int width, int height) {

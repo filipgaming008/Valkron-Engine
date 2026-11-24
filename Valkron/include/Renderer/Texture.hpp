@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/Core.hpp"
+#include "Renderer/API/RendererAPI.hpp"
 #include <string>
 
 namespace Valkron {
@@ -15,12 +16,12 @@ namespace Valkron {
             void bind(unsigned int slot = 0) const;
             void unbind() const;
 
-            unsigned int getID() const { return m_textureID; }
+            RendererId getID() const { return m_textureID; }
             int getWidth() const { return m_width; }
             int getHeight() const { return m_height; }
 
         private:
-            unsigned int m_textureID = 0;
+            RendererId m_textureID = 0;
             int m_width = 0;
             int m_height = 0;
             int m_channels = 0;

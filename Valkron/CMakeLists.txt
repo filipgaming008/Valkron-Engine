@@ -20,6 +20,14 @@ if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/stb/stb_image.h")
     message(FATAL_ERROR "stb submodule not found! Please run: git submodule update --init --recursive")
 endif()
 
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json/nlohmann/json.hpp")
+    message(FATAL_ERROR "nlohmann/json not found! Please download json.hpp into vendor/json/nlohlin/")
+endif()
+
+if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/cgltf/cgltf.h")
+    message(FATAL_ERROR "cgltf not found! Please download cgltf.h into vendor/cgltf/")
+endif()
+
 # Add source & header files
 file(GLOB_RECURSE PROJECT_HEADERS CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/*.hpp
@@ -38,6 +46,8 @@ target_include_directories(${PROJECT_NAME}
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/vendor/glfw/include
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/vendor/glm
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/stb
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/json
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/vendor/cgltf
     PUBLIC  ${CMAKE_BINARY_DIR}/Valkron/gladsources/glad_gl_core_46/include
 )
 

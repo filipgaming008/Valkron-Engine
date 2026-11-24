@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Core/Core.hpp"
+#include "Renderer/API/RendererAPI.hpp"
 #include <string>
 
 namespace Valkron {
@@ -21,14 +22,14 @@ namespace Valkron {
             void setMat3(const std::string& name, const float* value) const;
             void setMat4(const std::string& name, const float* value) const;
 
-            unsigned int getProgramID() const { return m_programID; }
+            RendererId getProgramID() const { return m_programID; }
 
         private:
-            unsigned int m_programID = 0;
+            RendererId m_programID = 0;
 
             static std::string readFile(const std::string& filePath);
-            static unsigned int compileShader(unsigned int type, const std::string& source);
-            static void checkProgramLink(unsigned int programID);
+            static RendererId compileShader(RendererId type, const std::string& source);
+            static void checkProgramLink(RendererId programID);
             int getUniformLocation(const std::string& name) const;
     };
 

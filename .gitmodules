@@ -10,3 +10,6 @@
 [submodule "Valkron/vendor/stb"]
 	path = Valkron/vendor/stb
 	url = https://github.com/nothings/stb.git
+[submodule "Valkron/vendor/googletest"]
+	path = Valkron/vendor/googletest
+	url = https://github.com/google/googletest.git
