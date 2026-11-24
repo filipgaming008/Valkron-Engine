@@ -18,8 +18,7 @@ set(VLK_SPV_OUTPUTS)
 
 foreach(SHADER ${VLK_SHADER_SOURCES})
     set(SRC "${CMAKE_SOURCE_DIR}/engine/assets/shaders/${SHADER}")
-    get_filename_component(NAME "${SHADER}" NAME_WLE)
-    set(OUT "${CMAKE_BINARY_DIR}/spv/shaders/${NAME}.spv")
+    set(OUT "${CMAKE_BINARY_DIR}/spv/shaders/${SHADER}.spv")
     add_custom_command(
         OUTPUT "${OUT}"
         COMMAND "${GLSLANG_VALIDATOR}" -V -o "${OUT}" "${SRC}"

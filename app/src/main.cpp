@@ -47,6 +47,12 @@ protected:
                 return true;
             });
 
+        // Boot into the sandbox scene (data-driven: JSON node tree).
+        if (getSceneManager().loadScene(vlk::Paths::assetPath("scenes/sandbox.scene")))
+            VLK_LOG_INFO("Sandbox scene loaded");
+        else
+            VLK_LOG_WARN("Sandbox scene failed to load; running without a scene");
+
         VLK_LOG_INFO("Sandbox initialized (Space = next color, Escape = quit)");
     }
 

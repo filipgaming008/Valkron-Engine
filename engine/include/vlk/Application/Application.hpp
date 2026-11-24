@@ -12,6 +12,8 @@ class InputManager;
 class Renderer;
 class CommandBuffer;
 class EventBus;
+class Node;
+class SceneManager;
 struct WindowConfig;
 
 struct VLK_API AppConfig {
@@ -73,6 +75,11 @@ protected:
     Renderer& getRenderer();
     EventBus& getBus();
 
+    /// Persistent tree root: loaded scenes attach here and tick every frame.
+    Node& getRootNode();
+    /// Scene manager bound to getRootNode() (loads/changeScene/instantiate).
+    SceneManager& getSceneManager();
+
     /// Stops the loop after the current frame.
     void quit(std::string reason = {});
 
@@ -80,6 +87,7 @@ private:
     AppConfig config_;
     struct Systems;
     std::unique_ptr<Systems> systems_;
+    std::shared_ptr<Node> rootNode_;
     bool running_ = false;
 };
 

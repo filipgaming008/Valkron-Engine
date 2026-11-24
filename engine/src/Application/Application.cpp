@@ -6,7 +6,11 @@
 #include "vlk/Event/EventBus.hpp"
 #include "vlk/Event/EngineEvents.hpp"
 #include "vlk/Input/InputManager.hpp"
+#include "vlk/Node/Node.hpp"
+#include "vlk/Node/NodeTypeRegistry.hpp"
+#include "vlk/Node/TransformNode.hpp"
 #include "vlk/Render/Renderer.hpp"
+#include "vlk/Scene/SceneManager.hpp"
 #include "vlk/Window/Window.hpp"
 
 #include <chrono>
@@ -31,6 +35,8 @@ const Window& Application::getWindow() const { return *systems_->window; }
 InputManager& Application::getInput() { return *systems_->input; }
 Renderer& Application::getRenderer() { return *systems_->renderer; }
 EventBus& Application::getBus() { return EventBus::get(); }
+Node& Application::getRootNode() { return *rootNode_; }
+SceneManager& Application::getSceneManager() { return SceneManager::get(); }
 
 void Application::quit(std::string reason) {
     if (!running_)
@@ -76,6 +82,13 @@ int Application::run() {
         return 1;
     }
 
+    // Persistent engine root: scenes attach here and are ticked every frame.
+    rootNode_ = std::make_shared<Node>("engine-root");
+    SceneManager::get().init(rootNode_.get());
+
+    // Register engine builtin node types for scene manifests.
+    registerNodeType<TransformNode>();
+
     systems_->renderer = std::make_unique<Renderer>();
     if (!systems_->renderer->init(*systems_->window)) {
         VLK_LOG_ERROR("Failed to initialize renderer");
@@ -118,14 +131,16 @@ int Application::run() {
         systems_->input->beginFrame();
         getBus().dispatch();
 
-        // Fixed-timestep physics.
+        // Fixed-timestep physics: scene tree first, then app hook.
         accumulator += dt;
         while (accumulator >= fixedDt && running_) {
+            rootNode_->physicsUpdate(fixedDt);
             onPhysicsUpdate(fixedDt);
             accumulator -= fixedDt;
         }
 
-        // Variable-rate game update.
+        // Variable-rate update: scene tree, then app hook.
+        rootNode_->update(dt);
         onUpdate(dt);
 
         // Render (skip frames while the swapchain is recreating).
@@ -133,6 +148,9 @@ int Application::run() {
             onRender(cmd);
             systems_->renderer->endFrame();
         }
+
+        // Scene switches apply outside the update/render ticks.
+        SceneManager::get().applyPendingSceneChange();
     }
 
     running_ = false;
@@ -142,6 +160,8 @@ int Application::run() {
     systems_->windowResized.unsubscribe();
     getBus().clear();
 
+    SceneManager::get().shutdown();
+    rootNode_.reset();
     systems_->renderer->shutdown();
     systems_->input->shutdown();
     systems_->window->destroy();
