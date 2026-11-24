@@ -13,3 +13,15 @@
 [submodule "Valkron/vendor/googletest"]
 	path = engine/vendor/googletest
 	url = https://github.com/google/googletest.git
+[submodule "engine/vendor/volk"]
+	path = engine/vendor/volk
+	url = https://github.com/zeux/volk
+[submodule "engine/vendor/vma"]
+	path = engine/vendor/vma
+	url = https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator
+[submodule "engine/vendor/miniaudio"]
+	path = engine/vendor/miniaudio
+	url = https://github.com/mackron/miniaudio
+[submodule "engine/vendor/jolt"]
+	path = engine/vendor/jolt
+	url = https://github.com/jrouwe/JoltPhysics
