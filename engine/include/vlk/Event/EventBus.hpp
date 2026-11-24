@@ -71,6 +71,10 @@ public:
     EventBus(const EventBus&) = delete;
     EventBus& operator=(const EventBus&) = delete;
 
+    /// Global bus accessor. The engine's platform layer (windowing, input)
+    /// routes its events through this instance.
+    static EventBus& get();
+
     /// Subscribes to an event type. Handler signature:
     /// bool(const E&) — return true to consume the event.
     template <typename E>

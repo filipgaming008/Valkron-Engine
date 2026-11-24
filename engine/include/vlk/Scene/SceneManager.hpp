@@ -1,0 +1,65 @@
+#pragma once
+
+#include "vlk/Core/Defines.hpp"
+#include "vlk/Node/Node.hpp"
+
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace vlk {
+
+/// Owns the currently active scene and loads scene/prefab files.
+///
+/// A scene file is a JSON node tree (the same format Node::vlkSerialize
+/// writes): an object with a "type" field plus "name"/"children"/"scripts"
+/// and any node-specific properties. The root may also be wrapped in a
+/// { "scene": {...} } object.
+///
+/// Usage:
+///     scenes.init(engineRootNode);
+///     scenes.changeScene("scenes/main_menu.scene");  // deferred
+///     scenes.applyPendingSceneChange();              // end of frame
+///
+/// Prefabs are regular scene files instanced via instantiate(); the returned
+/// tree starts when added to an active parent.
+class VLK_API SceneManager {
+public:
+    static SceneManager& get();
+
+    /// Initializes with the tree root scenes attach to.
+    void init(Node* root);
+    void shutdown();
+
+    /// Immediate load: destroys the current scene (onDestroy cascades) and
+    /// builds/starts the new one. False on parse/registry errors.
+    bool loadScene(const std::filesystem::path& path);
+
+    /// Deferred load: applies on the next applyPendingSceneChange() call so
+    /// scenes never switch mid-update. Succeeds immediately (validation
+    /// happens at apply time).
+    void changeScene(const std::filesystem::path& path);
+
+    /// Applies a pending deferred scene change (called by the app loop).
+    void applyPendingSceneChange();
+
+    /// Builds a scene file's node tree without attaching/starting it
+    /// (prefab instancing). Null on failure.
+    std::shared_ptr<Node> instantiate(const std::filesystem::path& path) const;
+
+    Node* currentScene() const { return currentScene_.get(); }
+    Node* root() const { return root_; }
+    bool hasPendingChange() const { return pendingPath_.has_value(); }
+    const std::filesystem::path& pendingScenePath() const { return *pendingPath_; }
+
+private:
+    SceneManager() = default;
+
+    Node* root_ = nullptr;
+    std::shared_ptr<Node> currentScene_;
+    std::optional<std::filesystem::path> pendingPath_;
+};
+
+} // namespace vlk
