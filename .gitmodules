@@ -1,15 +1,15 @@
 [submodule "Valkron/vendor/glfw"]
-	path = Valkron/vendor/glfw
+	path = engine/vendor/glfw
 	url = https://github.com/glfw/glfw.git
 [submodule "Valkron/vendor/glm"]
-	path = Valkron/vendor/glm
+	path = engine/vendor/glm
 	url = https://github.com/g-truc/glm.git
 [submodule "Valkron/vendor/glad"]
-	path = Valkron/vendor/glad
+	path = engine/vendor/glad
 	url = https://github.com/Dav1dde/glad.git
 [submodule "Valkron/vendor/stb"]
-	path = Valkron/vendor/stb
+	path = engine/vendor/stb
 	url = https://github.com/nothings/stb.git
 [submodule "Valkron/vendor/googletest"]
-	path = Valkron/vendor/googletest
+	path = engine/vendor/googletest
 	url = https://github.com/google/googletest.git
