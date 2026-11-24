@@ -21,7 +21,6 @@ public:
     std::vector<std::string> tags = {"default"};
 
     void vlkSerializeProperties(Serializer& s) override {
-        Node::vlkSerialize(s);
         s.field("speed", speed);
         s.field("active", active);
         s.field("tags", tags);
@@ -62,6 +61,7 @@ TEST(SceneManager, LoadBuildsTreeFromManifest) {
     auto engineRoot = std::make_shared<Node>("engine-root");
     SceneManager& scenes = SceneManager::get();
     scenes.init(engineRoot.get());
+    engineRoot->startTree();
 
     ASSERT_TRUE(scenes.loadScene(file));
     ASSERT_NE(scenes.currentScene(), nullptr);
@@ -99,6 +99,7 @@ TEST(SceneManager, DeferredChangeAppliesOnce) {
     auto engineRoot = std::make_shared<Node>("engine-root");
     SceneManager& scenes = SceneManager::get();
     scenes.init(engineRoot.get());
+    engineRoot->startTree();
 
     EXPECT_FALSE(scenes.hasPendingChange());
     scenes.changeScene(file);
@@ -127,6 +128,7 @@ TEST(SceneManager, InstantiateIsDetachedPrefab) {
     auto engineRoot = std::make_shared<Node>("engine-root");
     SceneManager& scenes = SceneManager::get();
     scenes.init(engineRoot.get());
+    engineRoot->startTree();
 
     std::shared_ptr<Node> prefab = scenes.instantiate(file);
     ASSERT_NE(prefab, nullptr);
@@ -158,6 +160,7 @@ TEST(SceneManager, ErrorPathsAreCleanFailures) {
     auto engineRoot = std::make_shared<Node>("engine-root");
     SceneManager& scenes = SceneManager::get();
     scenes.init(engineRoot.get());
+    engineRoot->startTree();
 
     EXPECT_FALSE(scenes.loadScene("/definitely/missing/scene.file"));
 

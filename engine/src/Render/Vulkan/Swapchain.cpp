@@ -104,7 +104,8 @@ void Swapchain::init(const Context& context, uint32_t requestedWidth, uint32_t r
     // Family indices are kept alive until vkCreateSwapchainKHR below.
     const std::array<uint32_t, 2> familyIndices = {context.graphicsFamily, context.presentFamily};
 
-    VkSwapchainCreateInfoKHR createInfo{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    VkSwapchainCreateInfoKHR createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     createInfo.surface = surface;
     createInfo.minImageCount = imageCount;
     createInfo.imageFormat = surfaceFormat.format;
@@ -141,7 +142,8 @@ void Swapchain::init(const Context& context, uint32_t requestedWidth, uint32_t r
 
     views.resize(images.size());
     for (size_t index = 0; index < images.size(); ++index) {
-        VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        VkImageViewCreateInfo viewInfo{};
+        viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         viewInfo.image = images[index];
         viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
         viewInfo.format = format;

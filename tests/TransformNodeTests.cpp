@@ -40,7 +40,10 @@ TEST(TransformNode, LocalMatrixFromTransform) {
     node.setRotation(glm::angleAxis(glm::radians(90.0f), glm::vec3(0, 1, 0)));
 
     EXPECT_EQ(extractTranslation(node.worldMatrix()), glm::vec3(1, 2, 3));
-    EXPECT_EQ(node.worldScale(), glm::vec3(2));
+    // Rotation introduces tiny float error in the matrix basis vectors.
+    EXPECT_FLOAT_EQ(node.worldScale().x, 2.0f);
+    EXPECT_FLOAT_EQ(node.worldScale().y, 2.0f);
+    EXPECT_FLOAT_EQ(node.worldScale().z, 2.0f);
     // Forward (-Z) rotated 90 deg around Y becomes -X... in GLM: (0,1,0) yaw
     // rotates -Z toward -X; verify against right-handed convention.
     const glm::vec3 fwd = node.forward();
@@ -61,17 +64,22 @@ TEST(TransformNode, ParentWorldInheritance) {
     EXPECT_EQ(child->worldPosition(), glm::vec3(101, 0, 0));
 }
 
-TEST(TransformNode, MixedTreesSkipPlainNodes) {
+TEST(TransformNode, PlainGroupNodesPreserveInheritance) {
     auto spatial = std::make_shared<SpatialTestNode>();
     spatial->setPosition({5, 5, 5});
-    auto plain = std::make_shared<Node>("plain"); // no transform
+    auto plain = std::make_shared<Node>("plain"); // grouping node, no transform
     auto leaf = std::make_shared<SpatialTestNode>();
     leaf->setPosition({1, 1, 1});
     plain->addChild(leaf);
     spatial->addChild(plain);
 
-    // Leaf's nearest TransformNode ancestor is missing -> identity parent.
-    EXPECT_EQ(leaf->worldPosition(), glm::vec3(1, 1, 1));
+    // Plain nodes are pure grouping: the transform chain passes through them,
+    // so the leaf inherits spatial's world transform.
+    EXPECT_EQ(leaf->worldPosition(), glm::vec3(6, 6, 6));
+
+    // Moving the ancestor must propagate through the group node.
+    spatial->setPosition({10, 10, 10});
+    EXPECT_EQ(leaf->worldPosition(), glm::vec3(11, 11, 11));
 }
 
 TEST(TransformSerialization, VecAndQuatRoundTrip) {

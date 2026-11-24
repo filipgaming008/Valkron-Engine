@@ -34,12 +34,12 @@ public:
     virtual const char* vlkTypeName() const = 0;
 
     /// Property serialization (same tree path on save and load).
-    virtual void vlkSerialize(Serializer& s) {}
+    virtual void vlkSerialize(Serializer&) {}
 
     // -- Lifecycle (host node drives these) -----------------------------------
     virtual void onStart() {}
-    virtual void onUpdate(float dt) {}
-    virtual void onPhysicsUpdate(float fixedDt) {}
+    virtual void onUpdate(float) {}
+    virtual void onPhysicsUpdate(float) {}
     virtual void onDestroy() {}
 
     /// The node this script is attached to. Valid between attach and destroy.

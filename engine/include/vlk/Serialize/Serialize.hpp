@@ -259,17 +259,21 @@ void serializeValue(SerializeNode& node, T& value, Serializer& s, bool saving) {
     } else if constexpr (GlmVectorType<T>) {
         serializeGlmVector(node, value, saving);
     } else if constexpr (VectorType<T>) {
+        // Sub-serializer over the vector's own node: element() must append to
+        // the array node, not to the enclosing object.
         if (saving) {
             node.makeArray();
+            Serializer arraySerializer(node, true);
             for (auto& elementValue : value)
-                s.element(elementValue);
+                arraySerializer.element(elementValue);
         } else {
             if (!node.isArray())
                 return;
             value.clear();
             value.resize(node.size());
+            Serializer arraySerializer(node, false);
             for (auto& elementValue : value)
-                s.element(elementValue);
+                arraySerializer.element(elementValue);
         }
     } else {
         // Unsupported type: fail loudly at compile time.

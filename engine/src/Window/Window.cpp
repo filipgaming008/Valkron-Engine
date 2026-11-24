@@ -134,6 +134,10 @@ bool Window::init(const WindowConfig& config) {
     return true;
 }
 
+Window::~Window() {
+    destroy();
+}
+
 void Window::destroy() {
     if (!window_)
         return;

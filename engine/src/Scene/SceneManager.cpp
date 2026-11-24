@@ -89,7 +89,12 @@ bool SceneManager::loadScene(const std::filesystem::path& path) {
         currentScene_.reset();
     }
 
-    root_->addChild(scene); // starts the tree
+    root_->addChild(scene); // starts the tree when the root is active
+    if (!scene->isStarted()) {
+        // Defensive: guarantee a started scene even if the app did not start
+        // its root node.
+        scene->startTree();
+    }
     currentScene_ = std::move(scene);
     pendingPath_.reset();
 

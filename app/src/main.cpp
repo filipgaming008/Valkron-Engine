@@ -1,4 +1,5 @@
 #include <vlk/Application/Application.hpp>
+#include <vlk/Core/FileSystem.hpp>
 #include <vlk/Core/Hash.hpp>
 #include <vlk/Core/Log.hpp>
 #include <vlk/Event/EventBus.hpp>
@@ -6,6 +7,7 @@
 #include <vlk/Input/InputManager.hpp>
 #include <vlk/Input/KeyNames.hpp>
 #include <vlk/Render/Renderer.hpp>
+#include <vlk/Scene/SceneManager.hpp>
 #include <vlk/Window/Window.hpp>
 
 #include <cmath>
@@ -23,7 +25,7 @@ protected:
 
     void onInit() override {
         // Input actions from a JSON manifest (remappable without recompiling).
-        if (!getInput().loadActionMap(vlk::Paths::assetPath("actions.json")))
+        if (!getInput().loadActionMap(vlk::fs::Paths::assetPath("actions.json")))
             VLK_LOG_WARN("Sandbox: actions.json not loaded, action bindings empty");
 
         // Event-driven wiring: quit on the "quit" action or window close.
@@ -48,7 +50,7 @@ protected:
             });
 
         // Boot into the sandbox scene (data-driven: JSON node tree).
-        if (getSceneManager().loadScene(vlk::Paths::assetPath("scenes/sandbox.scene")))
+        if (getSceneManager().loadScene(vlk::fs::Paths::assetPath("scenes/sandbox.scene")))
             VLK_LOG_INFO("Sandbox scene loaded");
         else
             VLK_LOG_WARN("Sandbox scene failed to load; running without a scene");

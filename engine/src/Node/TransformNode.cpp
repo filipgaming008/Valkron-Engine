@@ -26,10 +26,14 @@ const glm::mat4& TransformNode::worldMatrix() const {
 
 void TransformNode::invalidateTransform() {
     dirty_ = true;
-    forEachChild([](Node& child) {
-        if (auto* transformChild = dynamic_cast<TransformNode*>(&child))
-            transformChild->invalidateTransform();
-    });
+    // Recurse through ALL children: plain group nodes must not break the
+    // invalidation chain for TransformNode descendants.
+    forEachChild(
+        [](Node& child) {
+            if (auto* transformChild = dynamic_cast<TransformNode*>(&child))
+                transformChild->dirty_ = true;
+        },
+        /*recursive=*/true);
 }
 
 glm::vec3 TransformNode::worldPosition() const {
@@ -57,7 +61,8 @@ glm::vec3 TransformNode::up() const {
 }
 
 void TransformNode::vlkSerializeProperties(Serializer& s) {
-    Node::vlkSerialize(s);
+    // NOTE: Node::vlkSerialize() has already run (base data + scripts +
+    // children) and is calling this for subclass properties only.
 
     s.field("position", local.position);
 

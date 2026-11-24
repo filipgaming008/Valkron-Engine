@@ -131,12 +131,14 @@ public:
 protected:
     /// Node subclass hooks (called alongside scripts).
     virtual void onStart() {}
-    virtual void onUpdate(float dt) {}
-    virtual void onPhysicsUpdate(float fixedDt) {}
+    virtual void onUpdate(float) {}
+    virtual void onPhysicsUpdate(float) {}
     virtual void onDestroy() {}
 
-    /// Subclass properties: override and call Node::vlkSerialize(s) first.
-    virtual void vlkSerializeProperties(Serializer& s) {}
+    /// Subclass properties: override to serialize your own fields. Called by
+    /// Node::vlkSerialize() after the base data (name/enabled/scripts/
+    /// children) is handled — do NOT call Node::vlkSerialize() from here.
+    virtual void vlkSerializeProperties(Serializer&) {}
 
     // -- Script access for derived systems ------------------------------------
     std::vector<std::unique_ptr<Script>>& scriptStorage() { return scripts_; }

@@ -14,6 +14,8 @@ target_include_directories(Valkron PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_compile_definitions(Valkron PRIVATE VLK_BUILD)
 
 file(GLOB_RECURSE VLK_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+# Third-party implementation TUs belong to their own static libs (vlk_vma).
+list(FILTER VLK_SOURCES EXCLUDE REGEX ".*/src/ThirdParty/.*")
 target_sources(Valkron PRIVATE ${VLK_SOURCES})
 
 if(MSVC)

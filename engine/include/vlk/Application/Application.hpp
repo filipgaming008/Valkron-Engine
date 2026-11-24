@@ -2,6 +2,7 @@
 
 #include "vlk/Core/Defines.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -53,7 +54,7 @@ public:
 
 protected:
     // -- Lifecycle hooks -----------------------------------------------------
-    virtual void onConfigure(AppConfig& config) {}
+    virtual void onConfigure(AppConfig&) {}
     /// Systems are ready (window, input, renderer, bus). Subscribe to events,
     /// create content here.
     virtual void onInit() {}
@@ -61,12 +62,12 @@ protected:
 
     // -- Per-frame hooks -----------------------------------------------------
     /// Called once per frame with the variable frame delta (clamped).
-    virtual void onUpdate(float dt) {}
+    virtual void onUpdate(float) {}
     /// Called at a fixed rate (fixedUpdateHz) with a fixed timestep. Runs zero
     /// or more times per frame depending on frame time.
-    virtual void onPhysicsUpdate(float fixedDt) {}
+    virtual void onPhysicsUpdate(float) {}
     /// Render submission point. Only called when a command buffer was acquired.
-    virtual void onRender(CommandBuffer* cmd) {}
+    virtual void onRender(CommandBuffer*) {}
 
     // -- System access -------------------------------------------------------
     Window& getWindow();

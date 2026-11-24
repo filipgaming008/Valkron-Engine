@@ -84,6 +84,7 @@ int Application::run() {
 
     // Persistent engine root: scenes attach here and are ticked every frame.
     rootNode_ = std::make_shared<Node>("engine-root");
+    rootNode_->startTree(); // marks the tree active so attached scenes start
     SceneManager::get().init(rootNode_.get());
 
     // Register engine builtin node types for scene manifests.

@@ -15,6 +15,9 @@ namespace render {
 
 namespace {
 
+// Not exposed by the Vulkan headers volk includes; spelled out here.
+constexpr const char* kValidationLayerName = "VK_LAYER_KHRONOS_validation";
+
 #ifndef NDEBUG
 
 VKAPI_ATTR VkBool32 VKAPI_CALL debugMessageCallback(
@@ -31,7 +34,8 @@ VKAPI_ATTR VkBool32 VKAPI_CALL debugMessageCallback(
 }
 
 VkDebugUtilsMessengerCreateInfoEXT makeDebugMessengerInfo() {
-    VkDebugUtilsMessengerCreateInfoEXT info{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+    VkDebugUtilsMessengerCreateInfoEXT info{};
+    info.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
     info.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
                            VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
     info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
@@ -195,24 +199,26 @@ bool Context::init(Window& window) {
 
     std::vector<const char*> layers;
 #ifndef NDEBUG
-    if (instanceLayerAvailable(VK_LAYER_KHRONOS_validation_NAME)) {
-        layers.push_back(VK_LAYER_KHRONOS_validation_NAME);
+    if (instanceLayerAvailable(kValidationLayerName)) {
+        layers.push_back(kValidationLayerName);
         extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         validationEnabled = true;
     } else {
         VLK_LOG_WARN("Vulkan validation layer '{}' not available; running without validation",
-                     VK_LAYER_KHRONOS_validation_NAME);
+                     kValidationLayerName);
     }
 #endif
 
-    VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    VkApplicationInfo appInfo{};
+    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = VLK_ENGINE_NAME;
     appInfo.applicationVersion = VK_MAKE_API_VERSION(0, VLK_VERSION_MAJOR, VLK_VERSION_MINOR, VLK_VERSION_PATCH);
     appInfo.pEngineName = VLK_ENGINE_NAME;
     appInfo.engineVersion = VK_MAKE_API_VERSION(0, VLK_VERSION_MAJOR, VLK_VERSION_MINOR, VLK_VERSION_PATCH);
     appInfo.apiVersion = VK_API_VERSION_1_3;
 
-    VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    VkInstanceCreateInfo instanceInfo{};
+    instanceInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     instanceInfo.pApplicationInfo = &appInfo;
     instanceInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     instanceInfo.ppEnabledExtensionNames = extensions.data();
@@ -271,7 +277,8 @@ bool Context::init(Window& window) {
     const char* deviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 
     VkPhysicalDeviceFeatures deviceFeatures{};
-    VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    VkDeviceCreateInfo deviceInfo{};
+    deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     deviceInfo.queueCreateInfoCount = queueInfoCount;
     deviceInfo.pQueueCreateInfos = queueInfos.data();
     deviceInfo.pEnabledFeatures = &deviceFeatures;
