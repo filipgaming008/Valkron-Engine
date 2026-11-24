@@ -1,0 +1,86 @@
+#pragma once
+
+#include "vlk/Core/Defines.hpp"
+
+#include <memory>
+#include <string>
+
+namespace vlk {
+
+class Window;
+class InputManager;
+class Renderer;
+class CommandBuffer;
+class EventBus;
+struct WindowConfig;
+
+struct VLK_API AppConfig {
+    std::string title = "Valkron App";
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    bool resizable = true;
+    bool maximized = false;
+    bool vsync = true;
+    /// Physics tick rate in Hz (default 60). The engine steps
+    /// onPhysicsUpdate(fixedDt) with fixedDt = 1/fixedUpdateHz.
+    float fixedUpdateHz = 60.0f;
+};
+
+/// Owns the game loop and system wiring. Applications subclass it and
+/// override the lifecycle hooks:
+///
+///     class MyGame : public vlk::Application {
+///         void onConfigure(vlk::AppConfig& cfg) override { cfg.title = "My Game"; }
+///         void onInit() override { /* create nodes, load scenes */ }
+///         void onUpdate(float dt) override { /* per-frame game logic */ }
+///         void onPhysicsUpdate(float fixedDt) override { /* physics/world sim */ }
+///         void onRender(vlk::CommandBuffer* cmd) override { /* submit draws */ }
+///         void onShutdown() override { /* cleanup */ }
+///     };
+///
+/// Loop order per frame:
+///     poll events -> input actions -> queued event dispatch ->
+///     physics steps (fixed) -> onUpdate -> render -> present
+class VLK_API Application {
+public:
+    Application();
+    virtual ~Application();
+
+    /// Runs the loop until quit() or window close. Returns process exit code.
+    int run();
+
+protected:
+    // -- Lifecycle hooks -----------------------------------------------------
+    virtual void onConfigure(AppConfig& config) {}
+    /// Systems are ready (window, input, renderer, bus). Subscribe to events,
+    /// create content here.
+    virtual void onInit() {}
+    virtual void onShutdown() {}
+
+    // -- Per-frame hooks -----------------------------------------------------
+    /// Called once per frame with the variable frame delta (clamped).
+    virtual void onUpdate(float dt) {}
+    /// Called at a fixed rate (fixedUpdateHz) with a fixed timestep. Runs zero
+    /// or more times per frame depending on frame time.
+    virtual void onPhysicsUpdate(float fixedDt) {}
+    /// Render submission point. Only called when a command buffer was acquired.
+    virtual void onRender(CommandBuffer* cmd) {}
+
+    // -- System access -------------------------------------------------------
+    Window& getWindow();
+    const Window& getWindow() const;
+    InputManager& getInput();
+    Renderer& getRenderer();
+    EventBus& getBus();
+
+    /// Stops the loop after the current frame.
+    void quit(std::string reason = {});
+
+private:
+    AppConfig config_;
+    struct Systems;
+    std::unique_ptr<Systems> systems_;
+    bool running_ = false;
+};
+
+} // namespace vlk

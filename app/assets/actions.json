@@ -1,0 +1,6 @@
+{
+    "actions": {
+        "next_color": { "keys": ["Space"], "mouse": [] },
+        "quit": { "keys": ["Escape"], "mouse": [] }
+    }
+}

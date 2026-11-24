@@ -1,0 +1,154 @@
+#include "vlk/Application/Application.hpp"
+
+#include "vlk/Core/Assert.hpp"
+#include "vlk/Core/FileSystem.hpp"
+#include "vlk/Core/Log.hpp"
+#include "vlk/Event/EventBus.hpp"
+#include "vlk/Event/EngineEvents.hpp"
+#include "vlk/Input/InputManager.hpp"
+#include "vlk/Render/Renderer.hpp"
+#include "vlk/Window/Window.hpp"
+
+#include <chrono>
+
+namespace vlk {
+
+struct Application::Systems {
+    std::unique_ptr<Window> window;
+    std::unique_ptr<InputManager> input;
+    std::unique_ptr<Renderer> renderer;
+    EventBus::Connection windowClosed;
+    EventBus::Connection windowResized;
+};
+
+Application::Application()
+    : systems_(std::make_unique<Systems>()) {}
+
+Application::~Application() = default;
+
+Window& Application::getWindow() { return *systems_->window; }
+const Window& Application::getWindow() const { return *systems_->window; }
+InputManager& Application::getInput() { return *systems_->input; }
+Renderer& Application::getRenderer() { return *systems_->renderer; }
+EventBus& Application::getBus() { return EventBus::get(); }
+
+void Application::quit(std::string reason) {
+    if (!running_)
+        return;
+    running_ = false;
+    VLK_LOG_INFO("Shutdown requested: {}", reason.empty() ? "(no reason)" : reason);
+}
+
+int Application::run() {
+    config_ = AppConfig{};
+    onConfigure(config_);
+
+    Log::init(LogLevel::Info);
+    VLK_LOG_INFO("{} v{} initializing", VLK_ENGINE_NAME, VLK_VERSION_STRING);
+
+    fs::Paths::initFromExecutable();
+
+    if (!Window::initPlatformGLFW()) {
+        VLK_LOG_ERROR("Failed to initialize GLFW");
+        return 1;
+    }
+
+    WindowConfig windowConfig;
+    windowConfig.title = config_.title;
+    windowConfig.width = config_.width;
+    windowConfig.height = config_.height;
+    windowConfig.resizable = config_.resizable;
+    windowConfig.maximized = config_.maximized;
+    windowConfig.vsync = config_.vsync;
+
+    systems_->window = std::make_unique<Window>();
+    if (!systems_->window->init(windowConfig)) {
+        VLK_LOG_ERROR("Failed to create window '{}'", config_.title);
+        Window::shutdownPlatformGLFW();
+        return 1;
+    }
+
+    systems_->input = std::make_unique<InputManager>();
+    if (!systems_->input->init(*systems_->window)) {
+        VLK_LOG_ERROR("Failed to initialize input");
+        systems_->window->destroy();
+        Window::shutdownPlatformGLFW();
+        return 1;
+    }
+
+    systems_->renderer = std::make_unique<Renderer>();
+    if (!systems_->renderer->init(*systems_->window)) {
+        VLK_LOG_ERROR("Failed to initialize renderer");
+        systems_->input->shutdown();
+        systems_->window->destroy();
+        Window::shutdownPlatformGLFW();
+        return 2;
+    }
+
+    // Internal event wiring: window close + resize routing.
+    systems_->windowClosed = getBus().subscribe<WindowClosed>(
+        [this](const WindowClosed&) {
+            quit("window closed");
+            return false;
+        });
+    systems_->windowResized = getBus().subscribe<WindowResized>(
+        [this](const WindowResized& e) {
+            systems_->renderer->handleResize();
+            return false;
+        });
+
+    running_ = true;
+    onInit();
+
+    const float fixedDt = 1.0f / (config_.fixedUpdateHz > 0.0f ? config_.fixedUpdateHz : 60.0f);
+    float accumulator = 0.0f;
+    const float maxFrameDt = 0.25f;
+
+    auto lastTime = std::chrono::steady_clock::now();
+
+    while (running_ && !systems_->window->shouldClose()) {
+        Window::pollEvents();
+
+        const auto now = std::chrono::steady_clock::now();
+        float dt = std::chrono::duration<float>(now - lastTime).count();
+        lastTime = now;
+        dt = std::min(dt, maxFrameDt);
+
+        // Input transitions (action pressed/released events) + queued events.
+        systems_->input->beginFrame();
+        getBus().dispatch();
+
+        // Fixed-timestep physics.
+        accumulator += dt;
+        while (accumulator >= fixedDt && running_) {
+            onPhysicsUpdate(fixedDt);
+            accumulator -= fixedDt;
+        }
+
+        // Variable-rate game update.
+        onUpdate(dt);
+
+        // Render (skip frames while the swapchain is recreating).
+        if (CommandBuffer* cmd = systems_->renderer->beginFrame()) {
+            onRender(cmd);
+            systems_->renderer->endFrame();
+        }
+    }
+
+    running_ = false;
+    onShutdown();
+
+    systems_->windowClosed.unsubscribe();
+    systems_->windowResized.unsubscribe();
+    getBus().clear();
+
+    systems_->renderer->shutdown();
+    systems_->input->shutdown();
+    systems_->window->destroy();
+    Window::shutdownPlatformGLFW();
+
+    Log::shutdown();
+    return 0;
+}
+
+} // namespace vlk
