@@ -88,7 +88,10 @@ target_link_libraries(vlk_miniaudio PUBLIC pthread "${MA_DL_LIB}" m)
 file(GLOB VLK_LUA_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua/*.c")
 list(FILTER VLK_LUA_SOURCES EXCLUDE REGEX "/(lua|luac|onelua|linit|ltoplevel)\\.c$")
 add_library(vlk_lua STATIC ${VLK_LUA_SOURCES})
-target_include_directories(vlk_lua SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua")
+target_include_directories(vlk_lua SYSTEM PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua_shim"  # our <lua.hpp> shim shadows system Lua
+)
 find_library(LUA_M_LIB m REQUIRED)
 target_link_libraries(vlk_lua PUBLIC "${LUA_M_LIB}")
 
