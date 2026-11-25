@@ -22,6 +22,9 @@ Milestones:
 - [x] 7b. UI widget framework: Panel/Button/CheckBox/Slider/ProgressBar (logic + events; visual quads/text rendering pending)
 - [x] 8a. Signal graph: node signals/slots, connections serialized in scenes
 - [x] 8b. Docs refresh + sample polish
+- [x] B. Editor shell: ImGui docking, hierarchy, serializer inspector, save/load, play/pause
+- [ ] C. Gizmos + viewport preview + undo foundations (in flight)
+- [ ] D. Text + quad rendering for game UI widgets (in flight)
 - [x] A0. Cross-platform hardening: VALKRON_STATIC, MSVC conformance, CI matrix (linux+windows+asan)
 
 ## Layout
