@@ -5,6 +5,8 @@
 namespace vlk {
 
 class Window;
+class RenderPipeline;
+class Serializer;
 
 /// Minimal wrapper around a Vulkan command buffer handed out by
 /// Renderer::beginFrame(). The public API stays Vulkan-free; internal renderer
@@ -24,7 +26,11 @@ private:
 };
 
 /// RGBA color used for swapchain clears (and the demo triangle tint).
-struct ClearColor { float r = 0.08f, g = 0.09f, b = 0.12f, a = 1.0f; };
+/// Serializes as an [r, g, b, a] array.
+struct ClearColor { float r = 0.08f, g = 0.09f, b = 0.12f, a = 1.0f;
+
+    void vlkSerialize(Serializer& s); // defined in Renderer.cpp
+};
 
 /// Vulkan renderer facade. Owns the instance, device, surface, memory
 /// allocator, swapchain, frame synchronization and the milestone-2 demo
@@ -65,6 +71,15 @@ public:
     /// Milestone-2 demo: colored triangle via push constants (3 vertices),
     /// scaled to the current framebuffer aspect ratio. Pass 3 positions in NDC.
     void drawDemoTriangle(CommandBuffer* cmd, const float positions[3][4], ClearColor triangleColor);
+
+    /// Milestone-6: replaces the render pipeline (offscreen targets, post
+    /// passes, ...). Validates the pipeline first; on error the current
+    /// pipeline stays active and false is returned. Must be called on the
+    /// main thread; blocks until the GPU is idle while rebuilding.
+    bool applyPipeline(const RenderPipeline& pipeline);
+
+    /// The currently active pipeline (data view of what the renderer runs).
+    const RenderPipeline& pipeline() const;
 
 private:
     struct Impl;

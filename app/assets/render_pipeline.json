@@ -1,0 +1,22 @@
+{
+  "pipeline": {
+    "passes": [
+      {
+        "name": "scene",
+        "kind": "scene",
+        "target": "scene_color",
+        "clear": [0.08, 0.09, 0.12, 1.0],
+        "vertexShader": "shaders/triangle.vert",
+        "fragmentShader": "shaders/triangle.frag"
+      },
+      {
+        "name": "post",
+        "kind": "post",
+        "target": "swapchain",
+        "vertexShader": "shaders/post.vert",
+        "fragmentShader": "shaders/post.frag",
+        "inputs": ["scene_color"]
+      }
+    ]
+  }
+}

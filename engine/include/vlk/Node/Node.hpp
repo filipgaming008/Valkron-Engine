@@ -3,10 +3,13 @@
 #include "vlk/Core/Defines.hpp"
 #include "vlk/Node/NodeTypeRegistry.hpp"
 #include "vlk/Node/Script.hpp"
+#include "vlk/Node/Signal.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vlk {
@@ -113,6 +116,28 @@ public:
 
     const std::vector<std::unique_ptr<Script>>& scripts() const { return scripts_; }
 
+    // -- Signals & slots --------------------------------------------------------
+    /// This node's named signal (created on first access).
+    Signal& signal(std::string_view name);
+    bool hasSignal(std::string_view name) const;
+    /// Convenience: emits the named signal when it exists (no-op otherwise).
+    void emitSignal(std::string_view name);
+
+    /// Registers a named slot — a callable invoked when a connected signal
+    /// emits. Multiple slots may share a name.
+    void addSlot(std::string_view name, std::function<void()> slot);
+    void invokeSlot(std::string_view name);
+
+    /// Connects this node's named signal to another node's named slot. The
+    /// connection is recorded for scene serialization; `to` must outlive the
+    /// connection (nodes in the same scene tree normally satisfy this).
+    void connect(Node* to, std::string_view signalName, std::string_view slotName);
+
+    /// Resolves connections loaded from a scene file: 'to' nodes are looked
+    /// up by name under `searchBase` (usually the scene root). Called by the
+    /// scene manager after building the tree.
+    void resolvePendingConnections(Node& searchBase);
+
     // -- Lifecycle state ------------------------------------------------------
     /// True once onStart has run (node entered an active tree).
     bool isStarted() const { return started_; }
@@ -144,6 +169,19 @@ protected:
     std::vector<std::unique_ptr<Script>>& scriptStorage() { return scripts_; }
 
 private:
+    struct RecordedConnection {
+        std::string signalName;
+        std::string toName;
+        std::string slotName;
+    };
+    struct PendingConnection {
+        std::string signalName;
+        std::string toName;
+        std::string slotName;
+    };
+
+    void invokeSlotByHash(uint64_t nameHash);
+
     std::string name_;
     uint64_t nameHash_ = 0;
     bool enabled_ = true;
@@ -152,6 +190,11 @@ private:
     std::vector<std::shared_ptr<Node>> children_;
     std::vector<std::unique_ptr<Script>> scripts_;
     std::vector<std::unique_ptr<Script>> removingScripts_;
+
+    std::unordered_map<uint64_t, Signal> signals_;
+    std::unordered_map<uint64_t, std::vector<std::function<void()>>> slots_;
+    std::vector<RecordedConnection> connections_;
+    std::vector<PendingConnection> pendingConnections_;
 
     void detachScript(Script* script);
 };

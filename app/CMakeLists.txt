@@ -13,7 +13,7 @@ target_link_libraries(Sandbox PRIVATE Valkron::Valkron)
 find_program(GLSLANG_VALIDATOR glslangValidator REQUIRED)
 message(STATUS "glslangValidator: ${GLSLANG_VALIDATOR}")
 
-set(VLK_SHADER_SOURCES triangle.vert triangle.frag)
+set(VLK_SHADER_SOURCES triangle.vert triangle.frag post.vert post.frag)
 set(VLK_SPV_OUTPUTS)
 
 foreach(SHADER ${VLK_SHADER_SOURCES})

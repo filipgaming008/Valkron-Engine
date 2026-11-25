@@ -95,6 +95,7 @@ bool SceneManager::loadScene(const std::filesystem::path& path) {
         // its root node.
         scene->startTree();
     }
+    scene->resolvePendingConnections(*scene);
     currentScene_ = std::move(scene);
     pendingPath_.reset();
 

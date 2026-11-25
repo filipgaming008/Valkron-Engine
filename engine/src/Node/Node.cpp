@@ -241,17 +241,112 @@ void Node::physicsUpdate(float fixedDt) {
     }
 }
 
+// -- Signals & slots ---------------------------------------------------------
+
+Signal& Node::signal(std::string_view name) {
+    return signals_[fnv1a64(name)];
+}
+
+bool Node::hasSignal(std::string_view name) const {
+    return signals_.contains(fnv1a64(name));
+}
+
+void Node::emitSignal(std::string_view name) {
+    if (auto it = signals_.find(fnv1a64(name)); it != signals_.end())
+        it->second.emit();
+}
+
+void Node::addSlot(std::string_view name, std::function<void()> slot) {
+    VLK_VERIFY(slot != nullptr, "Node::addSlot: slot callable is empty");
+    slots_[fnv1a64(name)].push_back(std::move(slot));
+}
+
+void Node::invokeSlot(std::string_view name) {
+    invokeSlotByHash(fnv1a64(name));
+}
+
+void Node::invokeSlotByHash(uint64_t nameHash) {
+    if (auto it = slots_.find(nameHash); it != slots_.end()) {
+        for (auto& slot : it->second) {
+            if (slot)
+                slot();
+        }
+    }
+}
+
+void Node::connect(Node* to, std::string_view signalName, std::string_view slotName) {
+    VLK_VERIFY(to != nullptr, "Node::connect: target node is null");
+    const uint64_t slotHash = fnv1a64(slotName);
+    Node* target = to;
+    signal(signalName).connect([target, slotHash] {
+        if (target != nullptr)
+            target->invokeSlotByHash(slotHash);
+    });
+    connections_.push_back({std::string(signalName), to->name(), std::string(slotName)});
+}
+
+void Node::resolvePendingConnections(Node& searchBase) {
+    for (const auto& pending : pendingConnections_) {
+        Node* to = searchBase.findChild(pending.toName, true);
+        if (to == nullptr) {
+            VLK_LOG_WARN("Node '{}': connection target '{}' not found (signal '{}')",
+                         name_, pending.toName, pending.signalName);
+            continue;
+        }
+        connect(to, pending.signalName, pending.slotName);
+    }
+    pendingConnections_.clear();
+    for (auto& child : children_)
+        child->resolvePendingConnections(searchBase);
+}
+
 // -- Serialization -----------------------------------------------------------
 
 void Node::vlkSerialize(Serializer& s) {
     std::string typeName = vlkTypeName();
     s.field("type", typeName);
     s.field("name", name_);
+    // field() writes the string directly, bypassing setName(); keep the
+    // name-hash invariant after (re)loading.
+    nameHash_ = fnv1a64(name_);
     s.field("enabled", enabled_);
 
     vlkSerializeProperties(s);
 
     SerializeNode& nodeData = s.raw();
+
+    // Named signal-to-slot connections (recorded on save, pending on load).
+    if (s.isSaving()) {
+        if (!connections_.empty()) {
+            SerializeNode& connArray = nodeData.findOrCreate("connections");
+            connArray.makeArray();
+            for (const auto& connection : connections_) {
+                SerializeNode& entry = connArray.asElement(connArray.size());
+                entry.makeObject();
+                entry["signal"] = connection.signalName;
+                entry["to"] = connection.toName;
+                entry["slot"] = connection.slotName;
+            }
+        }
+    } else {
+        if (const SerializeNode* connArray = nodeData.find("connections")) {
+            for (size_t i = 0; i < connArray->size(); ++i) {
+                const SerializeNode* entry = connArray->at(i);
+                if (entry == nullptr)
+                    continue;
+                const SerializeNode* signalNode = entry->find("signal");
+                const SerializeNode* toNode = entry->find("to");
+                const SerializeNode* slotNode = entry->find("slot");
+                if (signalNode == nullptr || toNode == nullptr || slotNode == nullptr) {
+                    VLK_LOG_WARN("Node '{}': malformed connection entry", name_);
+                    continue;
+                }
+                pendingConnections_.push_back({signalNode->asStringSafe(),
+                                               toNode->asStringSafe(),
+                                               slotNode->asStringSafe()});
+            }
+        }
+    }
 
     if (s.isSaving()) {
         // Scripts: array of { "type", ...properties }.

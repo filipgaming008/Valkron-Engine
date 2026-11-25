@@ -44,6 +44,14 @@ VkShaderModule createShaderModule(VkDevice device, const std::filesystem::path& 
 void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
                             const std::filesystem::path& vertexShaderPath,
                             const std::filesystem::path& fragmentShaderPath) {
+    init(context, renderPass, vertexShaderPath, fragmentShaderPath, sizeof(DemoPushConstants), {});
+}
+
+void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
+                            const std::filesystem::path& vertexShaderPath,
+                            const std::filesystem::path& fragmentShaderPath,
+                            uint32_t pushConstantSize,
+                            const std::vector<VkDescriptorSetLayout>& setLayouts) {
     VkDevice device = context.device;
 
     VkShaderModule vertexModule = createShaderModule(device, vertexShaderPath);
@@ -115,16 +123,19 @@ void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
     colorBlend.attachmentCount = 1;
     colorBlend.pAttachments = &blendAttachment;
 
-    // Layout: a single 64-byte vertex-stage push constant block.
+    // Layout: an optional vertex-stage push-constant block plus the caller's
+    // descriptor set layouts (post passes hand in their sampled-input set).
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     pushRange.offset = 0;
-    pushRange.size = sizeof(DemoPushConstants);
+    pushRange.size = pushConstantSize;
 
     VkPipelineLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layoutInfo.pushConstantRangeCount = 1;
-    layoutInfo.pPushConstantRanges = &pushRange;
+    layoutInfo.pushConstantRangeCount = pushConstantSize > 0 ? 1u : 0u;
+    layoutInfo.pPushConstantRanges = pushConstantSize > 0 ? &pushRange : nullptr;
+    layoutInfo.setLayoutCount = static_cast<uint32_t>(setLayouts.size());
+    layoutInfo.pSetLayouts = setLayouts.data();
 
     VLK_VK_CHECK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &layout));
 
@@ -153,7 +164,7 @@ void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
     vkDestroyShaderModule(device, fragmentModule, nullptr);
     vkDestroyShaderModule(device, vertexModule, nullptr);
 
-    VLK_LOG_INFO("Demo triangle pipeline created ('{}', '{}')",
+    VLK_LOG_INFO("Graphics pipeline created ('{}', '{}')",
                  vertexShaderPath.string(), fragmentShaderPath.string());
 }
 

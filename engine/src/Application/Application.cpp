@@ -8,9 +8,13 @@
 #include "vlk/Input/InputManager.hpp"
 #include "vlk/Node/Node.hpp"
 #include "vlk/Node/NodeTypeRegistry.hpp"
+#include "vlk/Node/Signal.hpp"
 #include "vlk/Node/TransformNode.hpp"
 #include "vlk/Physics/PhysicsWorld.hpp"
 #include "vlk/Physics/RigidBodyNode.hpp"
+#include "vlk/Audio/AudioDevice.hpp"
+#include "vlk/Audio/AudioSourceNode.hpp"
+#include "vlk/UI/Widget.hpp"
 #include "vlk/Render/Renderer.hpp"
 #include "vlk/Scene/SceneManager.hpp"
 #include "vlk/Window/Window.hpp"
@@ -98,6 +102,13 @@ int Application::run() {
     // Register engine builtin node types for scene manifests.
     registerNodeType<TransformNode>();
     registerNodeType<RigidBodyNode>();
+    registerNodeType<AudioSourceNode>();
+    registerNodeType<WidgetNode>();
+    registerNodeType<Panel>();
+    registerNodeType<Button>();
+    registerNodeType<CheckBox>();
+    registerNodeType<Slider>();
+    registerNodeType<ProgressBar>();
 
     systems_->renderer = std::make_unique<Renderer>();
     if (!systems_->renderer->init(*systems_->window)) {

@@ -3,19 +3,63 @@
 #include "Vulkan/Context.hpp"
 #include "Vulkan/FrameResources.hpp"
 #include "Vulkan/GraphicsPipeline.hpp"
+#include "Vulkan/OffscreenTarget.hpp"
 #include "Vulkan/Swapchain.hpp"
+#include "vlk/Render/RenderPipeline.hpp"
 
 #include "vlk/Core/FileSystem.hpp"
 #include "vlk/Core/Log.hpp"
+#include "vlk/Serialize/Serialize.hpp"
 #include "vlk/Window/Window.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace vlk {
+
+// ---------------------------------------------------------------------------
+// ClearColor serialization: stored as an [r, g, b, a] array in manifests;
+// objects {"r": .., "g": .., "b": .., "a": ..} are accepted on load too.
+// ---------------------------------------------------------------------------
+
+void ClearColor::vlkSerialize(Serializer& s) {
+    SerializeNode& node = s.raw();
+    if (s.isSaving()) {
+        node.makeArray();
+        node.push(r);
+        node.push(g);
+        node.push(b);
+        node.push(a);
+        return;
+    }
+    if (node.isArray() && node.size() >= 4) {
+        auto read = [&node](size_t index, float& out) {
+            const SerializeNode* child = node.at(index);
+            if (child && child->isNumber())
+                out = static_cast<float>(child->asFloat());
+        };
+        read(0, r);
+        read(1, g);
+        read(2, b);
+        read(3, a);
+    } else if (node.isObject()) {
+        auto read = [&node](std::string_view key, float& out) {
+            const SerializeNode* child = node.find(key);
+            if (child && child->isNumber())
+                out = static_cast<float>(child->asFloat());
+        };
+        read("r", r);
+        read("g", g);
+        read("b", b);
+        read("a", a);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Renderer::Impl
@@ -27,19 +71,49 @@ struct Renderer::Impl {
     render::Context context;
     render::Swapchain swapchain;
     render::FrameResources frames;
-    render::GraphicsPipeline demoPipeline;
 
+    RenderPipeline pipeline;
+    /// True while the pipeline is the built-in default (scene -> swapchain):
+    /// its scene pass clears with the setClearColor() value instead of the
+    /// pass descriptor's own color.
+    bool pipelineIsDefault = true;
+
+    // Present-target rendering: one render pass (finalLayout PRESENT_SRC) and
+    // one framebuffer per swapchain image, used by the single pass that
+    // targets the swapchain.
     VkRenderPass renderPass = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> framebuffers;
     /// Present-wait semaphores, one per swapchain image, indexed by the
     /// acquired image index (the presentation engine consumes them per image).
     std::vector<VkSemaphore> presentDone;
 
-    std::filesystem::path vertexShaderPath;
-    std::filesystem::path fragmentShaderPath;
+    // Milestone-6 pipeline runtime: offscreen targets by name plus per-pass
+    // GPU state, both rebuilt together whenever the pipeline or the swapchain
+    // changes.
+    std::vector<std::string> offscreenTargetNames;
+    std::vector<render::OffscreenTarget> offscreenTargets;
+
+    struct PassRuntime {
+        bool isPost = false;
+        int32_t offscreenIndex = -1;                 // -1: renders to the swapchain
+        VkRenderPass renderPass = VK_NULL_HANDLE;    // offscreen targets only
+        VkFramebuffer framebuffer = VK_NULL_HANDLE;  // offscreen targets only
+        // scene: the app geometry pipeline (64-byte push constants).
+        render::GraphicsPipeline geometryPipeline;
+        // post: fullscreen triangle pipeline plus one descriptor set per
+        // input target (combined image sampler); set 0 is bound at draw.
+        render::GraphicsPipeline postPipeline;
+        VkDescriptorSetLayout postSetLayout = VK_NULL_HANDLE;
+        VkDescriptorPool postDescriptorPool = VK_NULL_HANDLE;
+        std::vector<VkDescriptorSet> postInputSets;
+    };
+    std::vector<PassRuntime> passRuntimes;
 
     ClearColor clearColor;
     CommandBuffer activeCommandBuffer;
+    /// Extent of the target the open (first) scene pass renders into; the
+    /// demo geometry scales its aspect ratio against it.
+    VkExtent2D activeExtent{};
 
     uint32_t frameIndex = 0;
     uint32_t currentImageIndex = 0;
@@ -55,13 +129,27 @@ struct Renderer::Impl {
     void recreateSwapchain(uint32_t width, uint32_t height);
     void createPresentDone();
     void destroyPresentDone();
+
+    int32_t indexOfTarget(std::string_view name) const;
+    void destroyPipelineRuntime();
+    void createPipelineRuntime();
 };
 
 namespace {
 
+// -- Pass vocabulary ----------------------------------------------------------
+
+/// Pass target reserved for the presented swapchain image; everything else
+/// names an offscreen target.
+constexpr std::string_view kSwapchainTarget = "swapchain";
+constexpr std::string_view kScenePassKind = "scene";
+constexpr std::string_view kPostPassKind = "post";
+
 // -- Render pass / framebuffers -----------------------------------------------
 
-VkRenderPass createRenderPass(VkDevice device, VkFormat colorFormat) {
+/// Render pass for the presented swapchain image: clears the acquired image
+/// and hands it back to the presentation engine at the end.
+VkRenderPass createSwapchainRenderPass(VkDevice device, VkFormat colorFormat) {
     VkAttachmentDescription colorAttachment{};
     colorAttachment.format = colorFormat;
     colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -94,12 +182,175 @@ VkRenderPass createRenderPass(VkDevice device, VkFormat colorFormat) {
     return renderPass;
 }
 
+/// Render pass for an offscreen target: clears (or discards, via the clear
+/// value handed to vkCmdBeginRenderPass) and leaves the image readable by a
+/// later pass's fragment shader. External dependencies make the layout
+/// transitions and the write -> sample ordering explicit.
+VkRenderPass createOffscreenRenderPass(VkDevice device, VkFormat colorFormat) {
+    VkAttachmentDescription colorAttachment{};
+    colorAttachment.format = colorFormat;
+    colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    colorAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+    VkAttachmentReference colorReference{};
+    colorReference.attachment = 0;
+    colorReference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &colorReference;
+
+    std::array<VkSubpassDependency, 2> dependencies{};
+    // Before the pass: color attachment output may start.
+    dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[0].dstSubpass = 0;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].srcAccessMask = 0;
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    // After the pass: fragment shaders of later passes sample the target.
+    dependencies[1].srcSubpass = 0;
+    dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+
+    VkRenderPassCreateInfo createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    createInfo.attachmentCount = 1;
+    createInfo.pAttachments = &colorAttachment;
+    createInfo.subpassCount = 1;
+    createInfo.pSubpasses = &subpass;
+    createInfo.dependencyCount = static_cast<uint32_t>(dependencies.size());
+    createInfo.pDependencies = dependencies.data();
+
+    VkRenderPass renderPass = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vkCreateRenderPass(device, &createInfo, nullptr, &renderPass));
+    return renderPass;
+}
+
+VkFramebuffer createFramebuffer(VkDevice device, VkRenderPass renderPass, VkImageView view,
+                                 VkExtent2D extent) {
+    VkFramebufferCreateInfo createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    createInfo.renderPass = renderPass;
+    createInfo.attachmentCount = 1;
+    createInfo.pAttachments = &view;
+    createInfo.width = extent.width;
+    createInfo.height = extent.height;
+    createInfo.layers = 1;
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vkCreateFramebuffer(device, &createInfo, nullptr, &framebuffer));
+    return framebuffer;
+}
+
 void destroyFramebuffers(VkDevice device, std::vector<VkFramebuffer>& framebuffers) {
     for (VkFramebuffer framebuffer : framebuffers) {
         if (framebuffer != VK_NULL_HANDLE)
             vkDestroyFramebuffer(device, framebuffer, nullptr);
     }
     framebuffers.clear();
+}
+
+void setViewportAndScissor(VkCommandBuffer commandBuffer, VkExtent2D extent) {
+    VkViewport viewport{};
+    viewport.x = 0.0f;
+    viewport.y = 0.0f;
+    viewport.width = static_cast<float>(extent.width);
+    viewport.height = static_cast<float>(extent.height);
+    viewport.minDepth = 0.0f;
+    viewport.maxDepth = 1.0f;
+    VkRect2D scissor{};
+    scissor.offset = VkOffset2D{0, 0};
+    scissor.extent = extent;
+    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+    vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+}
+
+// -- Pipeline validation ------------------------------------------------------
+
+/// Strict structural validation for pipelines handed to applyPipeline(): the
+/// renderer assumes these rules hold while recording frames. Violations keep
+/// the currently active pipeline alive.
+bool validatePipeline(const RenderPipeline& pipeline, std::string& error) {
+    const std::vector<RenderPassDesc>& passes = pipeline.passes();
+    auto fail = [&error](std::string message) {
+        error = std::move(message);
+        return false;
+    };
+
+    if (passes.empty())
+        return fail("pipeline has no passes");
+    // beginFrame() records the application geometry into the first pass, so
+    // it must be a scene pass.
+    if (passes.front().kind != kScenePassKind)
+        return fail(std::format("first pass '{}' must be a 'scene' pass (it receives the "
+                                "recorded application geometry)", passes.front().name));
+
+    for (size_t index = 0; index < passes.size(); ++index) {
+        const RenderPassDesc& desc = passes[index];
+        if (desc.kind != kScenePassKind && desc.kind != kPostPassKind)
+            return fail(std::format("pass '{}': unknown kind '{}' (expected 'scene' or 'post')",
+                                    desc.name, desc.kind));
+        if (desc.name.empty())
+            return fail(std::format("pass at index {}: name must not be empty", index));
+        for (size_t previous = 0; previous < index; ++previous) {
+            if (passes[previous].name == desc.name)
+                return fail(std::format("duplicate pass name '{}'", desc.name));
+        }
+
+        if (desc.target != kSwapchainTarget) {
+            if (desc.target.empty())
+                return fail(std::format("pass '{}': offscreen target name must not be empty", desc.name));
+            if ((desc.targetWidth == 0) != (desc.targetHeight == 0))
+                return fail(std::format("pass '{}': target '{}' must set targetWidth/targetHeight "
+                                        "together (0x0 = swapchain size)", desc.name, desc.target));
+            for (size_t previous = 0; previous < index; ++previous) {
+                const RenderPassDesc& other = passes[previous];
+                if (other.target != kSwapchainTarget && other.target == desc.target &&
+                    (other.targetWidth != desc.targetWidth || other.targetHeight != desc.targetHeight))
+                    return fail(std::format("pass '{}': target '{}' is already declared with a "
+                                            "different size", desc.name, desc.target));
+            }
+        }
+
+        if (desc.kind == kPostPassKind) {
+            if (desc.inputs.empty())
+                return fail(std::format("post pass '{}': at least one input target is required", desc.name));
+            for (const std::string& input : desc.inputs) {
+                bool found = false;
+                for (const RenderPassDesc& other : passes)
+                    found |= (other.target != kSwapchainTarget && other.target == input);
+                if (!found)
+                    return fail(std::format("post pass '{}': input '{}' does not name an offscreen "
+                                            "target rendered by any pass", desc.name, input));
+            }
+        }
+    }
+
+    // Exactly one swapchain pass, and it must be the last one (its output is
+    // the presented image).
+    size_t swapchainPassCount = 0;
+    size_t lastSwapchainIndex = passes.size();
+    for (size_t index = 0; index < passes.size(); ++index) {
+        if (passes[index].target == kSwapchainTarget) {
+            ++swapchainPassCount;
+            lastSwapchainIndex = index;
+        }
+    }
+    if (swapchainPassCount != 1)
+        return fail(std::format("expected exactly one pass targeting the swapchain, found {}",
+                                swapchainPassCount));
+    if (lastSwapchainIndex != passes.size() - 1)
+        return fail("the swapchain pass must be the last pass (its output is presented)");
+    return true;
 }
 
 } // namespace
@@ -111,17 +362,8 @@ void Renderer::Impl::createFramebuffers() {
 
     destroyFramebuffers(device, framebuffers);
     framebuffers.resize(views.size());
-    for (size_t index = 0; index < views.size(); ++index) {
-        VkFramebufferCreateInfo createInfo{};
-        createInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-        createInfo.renderPass = renderPass;
-        createInfo.attachmentCount = 1;
-        createInfo.pAttachments = &views[index];
-        createInfo.width = extent.width;
-        createInfo.height = extent.height;
-        createInfo.layers = 1;
-        VLK_VK_CHECK(vkCreateFramebuffer(device, &createInfo, nullptr, &framebuffers[index]));
-    }
+    for (size_t index = 0; index < views.size(); ++index)
+        framebuffers[index] = createFramebuffer(device, renderPass, views[index], extent);
 }
 
 void Renderer::Impl::destroyPresentDone() {
@@ -141,8 +383,168 @@ void Renderer::Impl::createPresentDone() {
         VLK_VK_CHECK(vkCreateSemaphore(context.device, &semaphoreInfo, nullptr, &semaphore));
 }
 
-/// Rebuilds swapchain + framebuffers (and render pass / demo pipeline when the
-/// color format changed) for a new framebuffer size.
+int32_t Renderer::Impl::indexOfTarget(std::string_view name) const {
+    for (size_t index = 0; index < offscreenTargetNames.size(); ++index) {
+        if (offscreenTargetNames[index] == name)
+            return static_cast<int32_t>(index);
+    }
+    return -1;
+}
+
+/// Tears down all per-pass GPU state and offscreen targets. Must run with the
+/// device idle (shutdown path or recreateSwapchain/applyPipeline wait first).
+void Renderer::Impl::destroyPipelineRuntime() {
+    const VkDevice device = context.device;
+
+    for (PassRuntime& runtime : passRuntimes) {
+        runtime.geometryPipeline.shutdown(context);
+        runtime.postPipeline.shutdown(context);
+        if (runtime.postDescriptorPool != VK_NULL_HANDLE) {
+            // Descriptor sets are freed with their pool.
+            vkDestroyDescriptorPool(device, runtime.postDescriptorPool, nullptr);
+            runtime.postDescriptorPool = VK_NULL_HANDLE;
+        }
+        if (runtime.postSetLayout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device, runtime.postSetLayout, nullptr);
+            runtime.postSetLayout = VK_NULL_HANDLE;
+        }
+        if (runtime.framebuffer != VK_NULL_HANDLE) {
+            vkDestroyFramebuffer(device, runtime.framebuffer, nullptr);
+            runtime.framebuffer = VK_NULL_HANDLE;
+        }
+        if (runtime.renderPass != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(device, runtime.renderPass, nullptr);
+            runtime.renderPass = VK_NULL_HANDLE;
+        }
+        runtime.postInputSets.clear();
+    }
+    passRuntimes.clear();
+
+    for (render::OffscreenTarget& target : offscreenTargets)
+        target.shutdown(context);
+    offscreenTargets.clear();
+    offscreenTargetNames.clear();
+}
+
+/// Builds offscreen targets and per-pass GPU state (render passes,
+/// framebuffers, pipelines, descriptor sets) from the current pipeline.
+void Renderer::Impl::createPipelineRuntime() {
+    const VkDevice device = context.device;
+    const std::vector<RenderPassDesc>& passes = pipeline.passes();
+    VLK_VERIFY(!passes.empty(), "createPipelineRuntime called with an empty pipeline");
+
+    // 1. Offscreen targets, deduplicated by name; the first pass naming a
+    //    target decides its size (0x0 follows the swapchain extent).
+    for (const RenderPassDesc& desc : passes) {
+        if (desc.target == kSwapchainTarget || indexOfTarget(desc.target) >= 0)
+            continue;
+        const uint32_t width = desc.targetWidth != 0 ? desc.targetWidth : swapchain.extent.width;
+        const uint32_t height = desc.targetHeight != 0 ? desc.targetHeight : swapchain.extent.height;
+        offscreenTargetNames.push_back(desc.target);
+        render::OffscreenTarget& target = offscreenTargets.emplace_back();
+        target.init(context, width, height, swapchain.format);
+    }
+
+    // 2. Per-pass runtime state.
+    passRuntimes.resize(passes.size());
+    for (size_t index = 0; index < passes.size(); ++index) {
+        const RenderPassDesc& desc = passes[index];
+        PassRuntime& runtime = passRuntimes[index];
+        runtime.isPost = (desc.kind == kPostPassKind);
+
+        // Swapchain passes share the present render pass and per-image
+        // framebuffers; offscreen passes get their own render pass (final
+        // layout: samplable) plus a single framebuffer.
+        VkRenderPass targetRenderPass = VK_NULL_HANDLE;
+        if (desc.target == kSwapchainTarget) {
+            runtime.offscreenIndex = -1;
+            targetRenderPass = renderPass;
+        } else {
+            runtime.offscreenIndex = indexOfTarget(desc.target);
+            VLK_VERIFY(runtime.offscreenIndex >= 0, "Offscreen target '{}' missing", desc.target);
+            const render::OffscreenTarget& target = offscreenTargets[static_cast<size_t>(runtime.offscreenIndex)];
+            targetRenderPass = createOffscreenRenderPass(device, target.format);
+            runtime.renderPass = targetRenderPass;
+            runtime.framebuffer = createFramebuffer(device, targetRenderPass, target.view, target.extent);
+        }
+
+        const std::filesystem::path vertexPath = fs::Paths::assetPath(desc.vertexShader + ".spv");
+        const std::filesystem::path fragmentPath = fs::Paths::assetPath(desc.fragmentShader + ".spv");
+
+        if (runtime.isPost) {
+            // Sampled-input set layout (binding 0: combined image sampler),
+            // then the fullscreen pipeline built on top of it.
+            VkDescriptorSetLayoutBinding binding{};
+            binding.binding = 0;
+            binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            binding.descriptorCount = 1;
+            binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+            VkDescriptorSetLayoutCreateInfo layoutInfo{};
+            layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            layoutInfo.bindingCount = 1;
+            layoutInfo.pBindings = &binding;
+            VLK_VK_CHECK(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &runtime.postSetLayout));
+
+            runtime.postPipeline.init(context, targetRenderPass, vertexPath, fragmentPath,
+                                      0, {runtime.postSetLayout});
+
+            // One descriptor set per input target; set 0 (inputs[0]) is the
+            // one bound when drawing. Rebuilt whenever targets are rebuilt.
+            if (!desc.inputs.empty()) {
+                VkDescriptorPoolSize poolSize{};
+                poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                poolSize.descriptorCount = static_cast<uint32_t>(desc.inputs.size());
+
+                VkDescriptorPoolCreateInfo poolInfo{};
+                poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+                poolInfo.maxSets = static_cast<uint32_t>(desc.inputs.size());
+                poolInfo.poolSizeCount = 1;
+                poolInfo.pPoolSizes = &poolSize;
+                VLK_VK_CHECK(vkCreateDescriptorPool(device, &poolInfo, nullptr, &runtime.postDescriptorPool));
+
+                runtime.postInputSets.resize(desc.inputs.size());
+                for (size_t input = 0; input < desc.inputs.size(); ++input) {
+                    const int32_t sourceIndex = indexOfTarget(desc.inputs[input]);
+                    VLK_VERIFY(sourceIndex >= 0, "Post pass input '{}' names no offscreen target",
+                               desc.inputs[input]);
+                    const render::OffscreenTarget& source =
+                        offscreenTargets[static_cast<size_t>(sourceIndex)];
+
+                    VkDescriptorSetAllocateInfo allocateInfo{};
+                    allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                    allocateInfo.descriptorPool = runtime.postDescriptorPool;
+                    allocateInfo.descriptorSetCount = 1;
+                    allocateInfo.pSetLayouts = &runtime.postSetLayout;
+                    VLK_VK_CHECK(vkAllocateDescriptorSets(device, &allocateInfo,
+                                                          &runtime.postInputSets[input]));
+
+                    VkDescriptorImageInfo imageInfo{};
+                    imageInfo.sampler = source.sampler;
+                    imageInfo.imageView = source.view;
+                    imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+                    VkWriteDescriptorSet write{};
+                    write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    write.dstSet = runtime.postInputSets[input];
+                    write.dstBinding = 0;
+                    write.descriptorCount = 1;
+                    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    write.pImageInfo = &imageInfo;
+                    vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+                }
+            }
+        } else {
+            // Scene pass: the application geometry pipeline (push constants),
+            // same shape as the milestone-2 demo pipeline.
+            runtime.geometryPipeline.init(context, targetRenderPass, vertexPath, fragmentPath);
+        }
+    }
+}
+
+/// Rebuilds swapchain + render pipeline runtime for a new framebuffer size.
+/// Offscreen targets sized 0x0 follow the swapchain extent; explicitly sized
+/// targets keep their size (they are rebuilt from the same descriptors).
 void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height) {
     VLK_VK_CHECK(vkDeviceWaitIdle(context.device));
 
@@ -156,10 +558,13 @@ void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height) {
     if (swapchain.format != previousFormat) {
         // Render pass compatibility depends on the color format.
         vkDestroyRenderPass(context.device, renderPass, nullptr);
-        renderPass = createRenderPass(context.device, swapchain.format);
-        demoPipeline.shutdown(context);
-        demoPipeline.init(context, renderPass, vertexShaderPath, fragmentShaderPath);
+        renderPass = createSwapchainRenderPass(context.device, swapchain.format);
     }
+
+    // Everything hanging off the old swapchain size/views is rebuilt: the
+    // pass runtimes pick up fresh target views and pipelines.
+    destroyPipelineRuntime();
+    createPipelineRuntime();
 
     // Image count may have changed: rebuild the per-image present semaphores.
     createPresentDone();
@@ -189,9 +594,6 @@ bool Renderer::init(Window& window) {
         return false;
     }
 
-    impl->vertexShaderPath = fs::Paths::assetPath("shaders/triangle.vert.spv");
-    impl->fragmentShaderPath = fs::Paths::assetPath("shaders/triangle.frag.spv");
-
     // Swapchain for the current window size.
     uint32_t width = 0;
     uint32_t height = 0;
@@ -201,19 +603,39 @@ bool Renderer::init(Window& window) {
     impl->lastFramebufferHeight = height;
 
     // Render pass follows the swapchain's color format.
-    impl->renderPass = createRenderPass(impl->context.device, impl->swapchain.format);
+    impl->renderPass = createSwapchainRenderPass(impl->context.device, impl->swapchain.format);
 
     // Per-frame command buffers + synchronization.
     impl->frames.init(impl->context);
 
-    // Milestone-2 demo pipeline.
-    impl->demoPipeline.init(impl->context, impl->renderPass, impl->vertexShaderPath, impl->fragmentShaderPath);
-
-    // Framebuffers tie the swapchain images to the render pass.
     impl->createPresentDone();
     impl->createFramebuffers();
 
+    // Milestone-6: render pipeline. Default = a single scene pass straight
+    // into the swapchain (the milestone-2 behavior); a manifest next to the
+    // executable replaces it.
+    RenderPipelineBuilder defaultPipeline;
+    RenderPassDesc scenePass;
+    scenePass.name = "scene";
+    scenePass.kind = kScenePassKind;
+    scenePass.target = kSwapchainTarget;
+    scenePass.clearColor = impl->clearColor;
+    scenePass.vertexShader = "shaders/triangle.vert";
+    scenePass.fragmentShader = "shaders/triangle.frag";
+    impl->pipeline = defaultPipeline.addPass(scenePass).build();
+    impl->createPipelineRuntime();
+
     impl_ = impl.release();
+
+    if (std::optional<RenderPipeline> manifest =
+            RenderPipeline::loadManifest(fs::Paths::assetPath("render_pipeline.json"))) {
+        if (applyPipeline(*manifest))
+            VLK_LOG_INFO("Render pipeline manifest applied");
+        else
+            VLK_LOG_WARN("Render pipeline manifest rejected; keeping the default pipeline");
+    } else {
+        VLK_LOG_INFO("Using the default built-in render pipeline (no usable manifest)");
+    }
 
     VLK_LOG_INFO("Vulkan renderer initialized ({}x{}, validation {})",
                  impl_->swapchain.extent.width, impl_->swapchain.extent.height,
@@ -230,10 +652,11 @@ void Renderer::shutdown() {
     if (impl.context.device != VK_NULL_HANDLE)
         VLK_VK_CHECK(vkDeviceWaitIdle(impl.context.device));
 
-    // Reverse creation order: pipeline, framebuffers, render pass, frame
-    // resources, swapchain, then the context (allocator, surface, messenger,
-    // device, instance).
-    impl.demoPipeline.shutdown(impl.context);
+    // Reverse creation order: pass runtimes (pipelines, descriptor pools,
+    // offscreen targets), swapchain framebuffers, present semaphores, the
+    // present render pass, frame resources, swapchain, then the context
+    // (allocator, surface, messenger, device, instance).
+    impl.destroyPipelineRuntime();
     destroyFramebuffers(impl.context.device, impl.framebuffers);
     impl.destroyPresentDone();
     if (impl.renderPass != VK_NULL_HANDLE) {
@@ -282,6 +705,12 @@ CommandBuffer* Renderer::beginFrame() {
         impl.recreateSwapchain(width, height);
     }
 
+    const std::vector<RenderPassDesc>& passes = impl.pipeline.passes();
+    if (impl.passRuntimes.empty() || passes.empty()) {
+        impl.activeCommandBuffer = CommandBuffer();
+        return nullptr;
+    }
+
     VkDevice device = impl.context.device;
     const uint32_t frame = impl.frameIndex;
     VkFence fence = impl.frames.inFlight[frame];
@@ -315,37 +744,41 @@ CommandBuffer* Renderer::beginFrame() {
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     VLK_VK_CHECK(vkBeginCommandBuffer(commandBuffer, &beginInfo));
 
-    // Render pass clears to the current clear color.
-    VkClearValue clearValue{};
-    clearValue.color.float32[0] = impl.clearColor.r;
-    clearValue.color.float32[1] = impl.clearColor.g;
-    clearValue.color.float32[2] = impl.clearColor.b;
-    clearValue.color.float32[3] = impl.clearColor.a;
+    // The first pass is the scene pass (validated): begin it against its own
+    // target — either the acquired swapchain image or an offscreen target.
+    const RenderPassDesc& firstPass = passes.front();
+    const Impl::PassRuntime& firstRuntime = impl.passRuntimes.front();
 
+    VkClearValue clearValue{};
+    const ClearColor& clear = impl.pipelineIsDefault ? impl.clearColor : firstPass.clearColor;
+    clearValue.color.float32[0] = clear.r;
+    clearValue.color.float32[1] = clear.g;
+    clearValue.color.float32[2] = clear.b;
+    clearValue.color.float32[3] = clear.a;
+
+    VkExtent2D extent{};
     VkRenderPassBeginInfo renderPassBegin{};
     renderPassBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    renderPassBegin.renderPass = impl.renderPass;
-    renderPassBegin.framebuffer = impl.framebuffers[imageIndex];
+    if (firstPass.target == kSwapchainTarget) {
+        renderPassBegin.renderPass = impl.renderPass;
+        renderPassBegin.framebuffer = impl.framebuffers[imageIndex];
+        extent = impl.swapchain.extent;
+    } else {
+        const render::OffscreenTarget& target =
+            impl.offscreenTargets[static_cast<size_t>(firstRuntime.offscreenIndex)];
+        renderPassBegin.renderPass = firstRuntime.renderPass;
+        renderPassBegin.framebuffer = firstRuntime.framebuffer;
+        extent = target.extent;
+    }
     renderPassBegin.renderArea.offset = VkOffset2D{0, 0};
-    renderPassBegin.renderArea.extent = impl.swapchain.extent;
+    renderPassBegin.renderArea.extent = extent;
     renderPassBegin.clearValueCount = 1;
     renderPassBegin.pClearValues = &clearValue;
     vkCmdBeginRenderPass(commandBuffer, &renderPassBegin, VK_SUBPASS_CONTENTS_INLINE);
 
-    // Dynamic state for this frame's render target size.
-    const VkExtent2D extent = impl.swapchain.extent;
-    VkViewport viewport{};
-    viewport.x = 0.0f;
-    viewport.y = 0.0f;
-    viewport.width = static_cast<float>(extent.width);
-    viewport.height = static_cast<float>(extent.height);
-    viewport.minDepth = 0.0f;
-    viewport.maxDepth = 1.0f;
-    VkRect2D scissor{};
-    scissor.offset = VkOffset2D{0, 0};
-    scissor.extent = extent;
-    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-    vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+    // Dynamic state for this pass's render target size.
+    setViewportAndScissor(commandBuffer, extent);
+    impl.activeExtent = extent;
 
     impl.currentImageIndex = imageIndex;
     impl.activeCommandBuffer = CommandBuffer(commandBuffer);
@@ -360,8 +793,66 @@ void Renderer::endFrame() {
     Impl& impl = *impl_;
     VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(impl.activeCommandBuffer.native());
     const uint32_t frame = impl.frameIndex;
+    const std::vector<RenderPassDesc>& passes = impl.pipeline.passes();
 
+    // Finalize the first scene pass opened by beginFrame().
     vkCmdEndRenderPass(commandBuffer);
+
+    // Execute the remaining passes in order: post passes draw a fullscreen
+    // triangle sampling their input target; scene passes only clear their
+    // target (the application geometry was recorded into the first pass).
+    // The last pass targets the swapchain (presented by the submit below).
+    for (size_t index = 1; index < passes.size() && index < impl.passRuntimes.size(); ++index) {
+        const RenderPassDesc& desc = passes[index];
+        const Impl::PassRuntime& runtime = impl.passRuntimes[index];
+
+        VkExtent2D extent{};
+        VkRenderPassBeginInfo renderPassBegin{};
+        renderPassBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        if (desc.target == kSwapchainTarget) {
+            renderPassBegin.renderPass = impl.renderPass;
+            renderPassBegin.framebuffer = impl.framebuffers[impl.currentImageIndex];
+            extent = impl.swapchain.extent;
+        } else {
+            const render::OffscreenTarget& target =
+                impl.offscreenTargets[static_cast<size_t>(runtime.offscreenIndex)];
+            renderPassBegin.renderPass = runtime.renderPass;
+            renderPassBegin.framebuffer = runtime.framebuffer;
+            extent = target.extent;
+        }
+        renderPassBegin.renderArea.offset = VkOffset2D{0, 0};
+        renderPassBegin.renderArea.extent = extent;
+
+        // Post passes fully cover their target; clear black as a safe
+        // backdrop. Scene passes clear with their descriptor's color (or the
+        // global one while the default pipeline is active).
+        VkClearValue clearValue{};
+        const ClearColor& clear = desc.kind == kPostPassKind
+                                      ? ClearColor{0.0f, 0.0f, 0.0f, 1.0f}
+                                      : (impl.pipelineIsDefault ? impl.clearColor : desc.clearColor);
+        clearValue.color.float32[0] = clear.r;
+        clearValue.color.float32[1] = clear.g;
+        clearValue.color.float32[2] = clear.b;
+        clearValue.color.float32[3] = clear.a;
+        renderPassBegin.clearValueCount = 1;
+        renderPassBegin.pClearValues = &clearValue;
+
+        vkCmdBeginRenderPass(commandBuffer, &renderPassBegin, VK_SUBPASS_CONTENTS_INLINE);
+        setViewportAndScissor(commandBuffer, extent);
+
+        if (runtime.isPost) {
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, runtime.postPipeline.handle);
+            if (!runtime.postInputSets.empty()) {
+                vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        runtime.postPipeline.layout, 0, 1, &runtime.postInputSets[0],
+                                        0, nullptr);
+            }
+            vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+        }
+
+        vkCmdEndRenderPass(commandBuffer);
+    }
+
     VLK_VK_CHECK(vkEndCommandBuffer(commandBuffer));
 
     // Submit: wait on the acquire semaphore at the color attachment stage,
@@ -419,13 +910,16 @@ void Renderer::drawDemoTriangle(CommandBuffer* cmd, const float positions[3][4],
                "Renderer::drawDemoTriangle called with no active command buffer");
 
     Impl& impl = *impl_;
+    if (impl.passRuntimes.empty())
+        return;
+    const Impl::PassRuntime& runtime = impl.passRuntimes.front();
     VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmd->native());
 
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.demoPipeline.handle);
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, runtime.geometryPipeline.handle);
 
-    // Scale the NDC positions to the current framebuffer aspect so the demo
-    // keeps its shape: the longer axis shrinks to match the shorter one.
-    const VkExtent2D extent = impl.swapchain.extent;
+    // Scale the NDC positions to the open scene pass's target aspect so the
+    // demo keeps its shape: the longer axis shrinks to match the shorter one.
+    const VkExtent2D extent = impl.activeExtent;
     if (extent.width == 0 || extent.height == 0)
         return;
     const float smaller = static_cast<float>(std::min(extent.width, extent.height));
@@ -444,9 +938,47 @@ void Renderer::drawDemoTriangle(CommandBuffer* cmd, const float positions[3][4],
     pushConstants.color[2] = triangleColor.b;
     pushConstants.color[3] = triangleColor.a;
 
-    vkCmdPushConstants(commandBuffer, impl.demoPipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+    vkCmdPushConstants(commandBuffer, runtime.geometryPipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
                        sizeof(render::DemoPushConstants), &pushConstants);
     vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+}
+
+bool Renderer::applyPipeline(const RenderPipeline& pipeline) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::applyPipeline called before init; ignoring");
+        return false;
+    }
+
+    std::string error;
+    if (!validatePipeline(pipeline, error)) {
+        VLK_LOG_ERROR("Render pipeline rejected: {}", error);
+        return false;
+    }
+
+    Impl& impl = *impl_;
+    VLK_VK_CHECK(vkDeviceWaitIdle(impl.context.device));
+
+    // Rebuild all render target and pass state from the new pipeline. The
+    // old pipeline stays active when validation failed (handled above);
+    // Vulkan resource failures remain fatal per engine policy (VLK_VK_CHECK).
+    impl.destroyPipelineRuntime();
+    impl.pipeline = pipeline;
+    impl.pipelineIsDefault = false;
+    impl.createPipelineRuntime();
+
+    std::string listing;
+    for (const RenderPassDesc& desc : impl.pipeline.passes()) {
+        if (!listing.empty())
+            listing += ", ";
+        listing += std::format("'{}' ({}) -> {}", desc.name, desc.kind, desc.target);
+    }
+    VLK_LOG_INFO("Render pipeline applied: {} pass(es): {}", impl.pipeline.passes().size(), listing);
+    return true;
+}
+
+const RenderPipeline& Renderer::pipeline() const {
+    VLK_VERIFY(impl_ != nullptr, "Renderer::pipeline() called before init");
+    return impl_->pipeline;
 }
 
 } // namespace vlk
