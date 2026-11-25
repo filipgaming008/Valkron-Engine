@@ -3,6 +3,7 @@
 #include "vlk/Core/Assert.hpp"
 #include "vlk/Core/FileSystem.hpp"
 #include "vlk/Core/Log.hpp"
+#include "vlk/Editor/Editor.hpp"
 #include "vlk/Event/EventBus.hpp"
 #include "vlk/Event/EngineEvents.hpp"
 #include "vlk/Input/InputManager.hpp"
@@ -32,6 +33,7 @@ struct Application::Systems {
     std::unique_ptr<InputManager> input;
     std::unique_ptr<Renderer> renderer;
     std::unique_ptr<PhysicsWorld> physics;
+    std::unique_ptr<Editor> editor;
     EventBus::Connection windowClosed;
     EventBus::Connection windowResized;
 };
@@ -47,6 +49,7 @@ InputManager& Application::getInput() { return *systems_->input; }
 Renderer& Application::getRenderer() { return *systems_->renderer; }
 EventBus& Application::getBus() { return EventBus::get(); }
 PhysicsWorld& Application::getPhysicsWorld() { return *systems_->physics; }
+Editor& Application::getEditor() { return *systems_->editor; }
 Node& Application::getRootNode() { return *rootNode_; }
 SceneManager& Application::getSceneManager() { return SceneManager::get(); }
 
@@ -144,6 +147,16 @@ int Application::run() {
     running_ = true;
     onInit();
 
+    // Editor shell: created for every application (apps wire their scene into
+    // it via onEditorInit). A failed init keeps the app running without UI.
+    systems_->editor = std::make_unique<Editor>();
+    if (systems_->editor->init(*systems_->window, *systems_->renderer)) {
+        systems_->editor->setQuitCallback([this] { quit("editor menu"); });
+        onEditorInit(*systems_->editor);
+    } else {
+        VLK_LOG_ERROR("Editor initialization failed; continuing without editor UI");
+    }
+
     const float fixedDt = 1.0f / (config_.fixedUpdateHz > 0.0f ? config_.fixedUpdateHz : 60.0f);
     float accumulator = 0.0f;
     const float maxFrameDt = 0.25f;
@@ -158,33 +171,54 @@ int Application::run() {
         lastTime = now;
         dt = std::min(dt, maxFrameDt);
 
+        // The editor's play state gates simulation (rendering continues); its
+        // input capture gates game actions (InputManager).
+        const bool playing = !systems_->editor || systems_->editor->playing();
+        systems_->input->setUIWantsInput(systems_->editor &&
+                                         (systems_->editor->wantsMouse() ||
+                                          systems_->editor->wantsKeyboard()));
+
         // Input transitions (action pressed/released events) + queued events.
         systems_->input->beginFrame();
         getBus().dispatch();
 
         // Fixed-timestep physics: simulate the world, then let nodes react
-        // (bodies sync their transforms), then the app hook.
-        accumulator += dt;
-        while (accumulator >= fixedDt && running_) {
-            systems_->physics->step(fixedDt);
-            rootNode_->physicsUpdate(fixedDt);
-            onPhysicsUpdate(fixedDt);
-            accumulator -= fixedDt;
+        // (bodies sync their transforms), then the app hook. Paused: no
+        // accumulation, so resuming starts at a fresh fixed step.
+        if (playing) {
+            accumulator += dt;
+            while (accumulator >= fixedDt && running_) {
+                systems_->physics->step(fixedDt);
+                rootNode_->physicsUpdate(fixedDt);
+                onPhysicsUpdate(fixedDt);
+                accumulator -= fixedDt;
+            }
+        } else {
+            accumulator = 0.0f;
         }
 
         // Variable-rate update: scene tree, then app hook.
-        rootNode_->update(dt);
-        onUpdate(dt);
+        if (playing) {
+            rootNode_->update(dt);
+            onUpdate(dt);
+        }
 
-        // Render (skip frames while the swapchain is recreating).
+        // Render (skip frames while the swapchain is recreating). The editor
+        // UI records after the app's draws; endFrame() places its draw data
+        // into the final swapchain pass.
         if (CommandBuffer* cmd = systems_->renderer->beginFrame()) {
             onRender(cmd);
             MeshNode::renderTree(*systems_->renderer, cmd, *rootNode_);
+            if (systems_->editor)
+                systems_->editor->render(cmd);
             systems_->renderer->endFrame();
         }
 
-        // Scene switches apply outside the update/render ticks.
+        // Scene switches apply outside the update/render ticks; deferred
+        // editor operations (Delete / reparent) follow at the same boundary.
         SceneManager::get().applyPendingSceneChange();
+        if (systems_->editor)
+            systems_->editor->applyPendingNodeDestruction();
     }
 
     running_ = false;
@@ -197,6 +231,12 @@ int Application::run() {
     SceneManager::get().shutdown();
     ScriptHost::get().clear();
     rootNode_.reset();
+    // Editor backends must release their device/window state while the
+    // renderer and window are still alive.
+    if (systems_->editor) {
+        systems_->editor->shutdown();
+        systems_->editor.reset();
+    }
     systems_->physics->shutdown();
     systems_->renderer->shutdown();
     systems_->input->shutdown();

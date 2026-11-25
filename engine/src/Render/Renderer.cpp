@@ -17,6 +17,12 @@
 #include "vlk/Serialize/Serialize.hpp"
 #include "vlk/Window/Window.hpp"
 
+// Editor overlay: ImGui draw data handed over via renderImGui() is recorded
+// into the final swapchain pass by endFrame(). Included after Context.hpp so
+// volk (and its VK_NO_PROTOTYPES) is already in effect.
+#include <imgui.h>
+#include <backends/imgui_impl_vulkan.h>
+
 // Single TU defining the stb_image implementation for the whole engine: all
 // texture decode paths (file, memory) go through Renderer.cpp so other TUs
 // must not define STB_IMAGE_IMPLEMENTATION.
@@ -100,6 +106,31 @@ struct Renderer::Impl {
     /// Depth attachment matching each swapchain image (same indices), built
     /// and torn down together with the framebuffers.
     std::vector<render::DepthImage> swapchainDepth;
+
+    // -- Editor (ImGui) overlay support -----------------------------------------
+    /// Overlay variant of the present pass: LOADs the presented image instead
+    /// of clearing (setOverlayFinalPass). The first frame after enabling —
+    /// and after every swapchain recreate — still clears: a freshly created
+    /// swapchain image starts in the UNDEFINED layout, which a LOAD pass is
+    /// not allowed to reference (it requires initialLayout PRESENT_SRC).
+    VkRenderPass overlayRenderPass = VK_NULL_HANDLE;
+    std::vector<VkFramebuffer> overlayFramebuffers;
+    std::vector<render::DepthImage> overlayDepth;
+    bool overlayFinalPass = false;
+    bool overlayFirstFrame = true;
+
+    /// ImGui draw data handed over by Editor::render() this frame; recorded
+    /// into the final swapchain pass by endFrame().
+    void* pendingImGuiDrawData = nullptr;
+
+    /// Bumped whenever the pass runtime is rebuilt (init, resize, pipeline
+    /// change); exposed through getImGuiBackendInfo so the editor can pin and
+    /// re-create GPU objects tied to the pass runtime.
+    uint32_t runtimeGeneration = 0;
+
+    /// The instance's Vulkan API version (Context::init uses the same value).
+    static constexpr uint32_t kVulkanApiVersion = VK_API_VERSION_1_3;
+
     /// Present-wait semaphores, one per swapchain image, indexed by the
     /// acquired image index (the presentation engine consumes them per image).
     std::vector<VkSemaphore> presentDone;
@@ -295,18 +326,22 @@ constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
 
 /// Render pass for the presented swapchain image: clears the acquired image
 /// (color + depth) and hands it back to the presentation engine at the end.
+/// In overlay mode the color attachment is LOADed instead (with
+/// initialLayout PRESENT_SRC) so draws in the same pass land on top of the
+/// previously presented content.
 VkRenderPass createSwapchainRenderPass(VkDevice device, VkFormat colorFormat,
-                                       VkFormat depthFormat) {
+                                       VkFormat depthFormat, bool overlay) {
     std::array<VkAttachmentDescription, 2> attachments{};
 
     VkAttachmentDescription& colorAttachment = attachments[0];
     colorAttachment.format = colorFormat;
     colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
-    colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    colorAttachment.loadOp = overlay ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
     colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    colorAttachment.initialLayout =
+        overlay ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED;
     colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
     VkAttachmentDescription& depthAttachment = attachments[1];
@@ -595,6 +630,19 @@ void Renderer::Impl::createFramebuffers() {
         framebuffers[index] = createFramebuffer(device, renderPass, views[index],
                                                 swapchainDepth[index].view, extent);
     }
+
+    // The overlay pass gets its own framebuffer set (its render pass differs
+    // from the default one). Built only while overlay mode is enabled.
+    if (overlayFinalPass) {
+        overlayDepth.resize(views.size());
+        overlayFramebuffers.resize(views.size());
+        for (size_t index = 0; index < views.size(); ++index) {
+            overlayDepth[index].init(context, extent.width, extent.height, kDepthFormat);
+            overlayFramebuffers[index] = createFramebuffer(device, overlayRenderPass,
+                                                           views[index],
+                                                           overlayDepth[index].view, extent);
+        }
+    }
 }
 
 void Renderer::Impl::destroySwapchainFramebuffers() {
@@ -602,6 +650,11 @@ void Renderer::Impl::destroySwapchainFramebuffers() {
     for (render::DepthImage& depth : swapchainDepth)
         depth.shutdown(context);
     swapchainDepth.clear();
+
+    destroyFramebuffers(context.device, overlayFramebuffers);
+    for (render::DepthImage& depth : overlayDepth)
+        depth.shutdown(context);
+    overlayDepth.clear();
 }
 
 void Renderer::Impl::destroyPresentDone() {
@@ -1344,6 +1397,10 @@ void Renderer::Impl::createPipelineRuntime() {
                                       /*depthTestAndWrite=*/true);
         }
     }
+
+    // Consumers pinning GPU objects to the pass runtime (the editor's ImGui
+    // pipeline) re-create them when this generation changes.
+    ++runtimeGeneration;
 }
 
 /// Rebuilds swapchain + render pipeline runtime for a new framebuffer size.
@@ -1362,8 +1419,18 @@ void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height) {
     if (swapchain.format != previousFormat) {
         // Render pass compatibility depends on the color format.
         vkDestroyRenderPass(context.device, renderPass, nullptr);
-        renderPass = createSwapchainRenderPass(context.device, swapchain.format, kDepthFormat);
+        renderPass = createSwapchainRenderPass(context.device, swapchain.format, kDepthFormat,
+                                               /*overlay=*/false);
+        if (overlayRenderPass != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(context.device, overlayRenderPass, nullptr);
+            overlayRenderPass = createSwapchainRenderPass(context.device, swapchain.format,
+                                                          kDepthFormat, /*overlay=*/true);
+        }
     }
+
+    // Fresh swapchain images start UNDEFINED: the overlay pass must clear on
+    // the first frame after a recreate before it can LOAD presented content.
+    overlayFirstFrame = true;
 
     // Everything hanging off the old swapchain size/views is rebuilt: the
     // pass runtimes pick up fresh target views and pipelines.
@@ -1408,7 +1475,7 @@ bool Renderer::init(Window& window) {
 
     // Render pass follows the swapchain's color format (+ depth attachment).
     impl->renderPass = createSwapchainRenderPass(impl->context.device, impl->swapchain.format,
-                                                 kDepthFormat);
+                                                 kDepthFormat, /*overlay=*/false);
 
     // Per-frame command buffers + synchronization.
     impl->frames.init(impl->context);
@@ -1594,8 +1661,13 @@ CommandBuffer* Renderer::beginFrame() {
     VkRenderPassBeginInfo renderPassBegin{};
     renderPassBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     if (firstPass.target == kSwapchainTarget) {
-        renderPassBegin.renderPass = impl.renderPass;
-        renderPassBegin.framebuffer = impl.framebuffers[imageIndex];
+        // Overlay mode swaps in the LOAD variant of the present pass — except
+        // for the first frame after enabling/recreating (images start
+        // UNDEFINED and must be cleared first).
+        const bool overlayFrame = impl.overlayFinalPass && !impl.overlayFirstFrame;
+        renderPassBegin.renderPass = overlayFrame ? impl.overlayRenderPass : impl.renderPass;
+        renderPassBegin.framebuffer = overlayFrame ? impl.overlayFramebuffers[imageIndex]
+                                                   : impl.framebuffers[imageIndex];
         extent = impl.swapchain.extent;
     } else {
         const render::OffscreenTarget& target =
@@ -1620,6 +1692,7 @@ CommandBuffer* Renderer::beginFrame() {
 
     impl.currentImageIndex = imageIndex;
     impl.activeCommandBuffer = CommandBuffer(commandBuffer);
+    impl.pendingImGuiDrawData = nullptr; // each frame starts without an overlay
     return &impl.activeCommandBuffer;
 }
 
@@ -1632,6 +1705,14 @@ void Renderer::endFrame() {
     VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(impl.activeCommandBuffer.native());
     const uint32_t frame = impl.frameIndex;
     const std::vector<RenderPassDesc>& passes = impl.pipeline.passes();
+
+    // Editor overlay (single-pass pipelines): the first scene pass IS the
+    // final swapchain pass — record the pending ImGui draw data on top of the
+    // application geometry before it ends.
+    if (passes.size() == 1 && impl.pendingImGuiDrawData != nullptr) {
+        ImGui_ImplVulkan_RenderDrawData(static_cast<ImDrawData*>(impl.pendingImGuiDrawData),
+                                        commandBuffer);
+    }
 
     // Finalize the first scene pass opened by beginFrame().
     vkCmdEndRenderPass(commandBuffer);
@@ -1648,8 +1729,11 @@ void Renderer::endFrame() {
         VkRenderPassBeginInfo renderPassBegin{};
         renderPassBegin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         if (desc.target == kSwapchainTarget) {
-            renderPassBegin.renderPass = impl.renderPass;
-            renderPassBegin.framebuffer = impl.framebuffers[impl.currentImageIndex];
+            const bool overlayFrame = impl.overlayFinalPass && !impl.overlayFirstFrame;
+            renderPassBegin.renderPass = overlayFrame ? impl.overlayRenderPass : impl.renderPass;
+            renderPassBegin.framebuffer = overlayFrame
+                                              ? impl.overlayFramebuffers[impl.currentImageIndex]
+                                              : impl.framebuffers[impl.currentImageIndex];
             extent = impl.swapchain.extent;
         } else {
             const render::OffscreenTarget& target =
@@ -1690,8 +1774,20 @@ void Renderer::endFrame() {
             vkCmdDraw(commandBuffer, 3, 1, 0, 0);
         }
 
+        // Editor overlay: the final pass is the swapchain pass (validated) —
+        // record the pending ImGui draw data after the pass's own draws so
+        // the editor UI sits on top of everything.
+        if (index + 1 == passes.size() && impl.pendingImGuiDrawData != nullptr) {
+            ImGui_ImplVulkan_RenderDrawData(static_cast<ImDrawData*>(impl.pendingImGuiDrawData),
+                                            commandBuffer);
+        }
+
         vkCmdEndRenderPass(commandBuffer);
     }
+
+    // The overlay pass may LOAD (instead of clear) from the next frame on.
+    impl.overlayFirstFrame = false;
+    impl.pendingImGuiDrawData = nullptr;
 
     VLK_VK_CHECK(vkEndCommandBuffer(commandBuffer));
 
@@ -2243,6 +2339,81 @@ bool Renderer::applyPipeline(const RenderPipeline& pipeline) {
 const RenderPipeline& Renderer::pipeline() const {
     VLK_VERIFY(impl_ != nullptr, "Renderer::pipeline() called before init");
     return impl_->pipeline;
+}
+
+// -- Editor (ImGui) overlay support ---------------------------------------------
+
+bool Renderer::getImGuiBackendInfo(ImGuiBackendInfo& out) const {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::getImGuiBackendInfo called before init");
+        return false;
+    }
+
+    Impl& impl = *impl_;
+    out.instance = impl.context.instance;
+    out.physicalDevice = impl.context.physicalDevice;
+    out.device = impl.context.device;
+    out.queue = impl.context.graphicsQueue;
+    out.queueFamily = &impl.context.graphicsFamily; // address stays valid for the Impl lifetime
+    // The overlay target: the final swapchain render pass (endFrame records
+    // ImGui draw data into it, after every pipeline pass has run).
+    out.renderPass = impl.renderPass;
+    out.imageCount = static_cast<uint32_t>(impl.swapchain.views.size());
+    out.minImageCount = static_cast<uint32_t>(impl.swapchain.views.size());
+    out.msaaSamples = 1;
+    out.apiVersion = Impl::kVulkanApiVersion;
+    out.runtimeGeneration = impl.runtimeGeneration;
+    return true;
+}
+
+void Renderer::setOverlayFinalPass(bool overlay) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::setOverlayFinalPass called before init; ignoring");
+        return;
+    }
+    Impl& impl = *impl_;
+    if (impl.overlayFinalPass == overlay)
+        return;
+
+    // Render pass + framebuffers are replaced: nothing may reference them
+    // (call between frames).
+    VLK_VK_CHECK(vkDeviceWaitIdle(impl.context.device));
+
+    if (overlay) {
+        if (impl.overlayRenderPass == VK_NULL_HANDLE) {
+            impl.overlayRenderPass = createSwapchainRenderPass(impl.context.device,
+                                                               impl.swapchain.format,
+                                                               kDepthFormat, /*overlay=*/true);
+        }
+        impl.overlayFinalPass = true;
+        impl.overlayFirstFrame = true; // clear before the first LOAD frame
+        impl.createFramebuffers();
+    } else {
+        impl.overlayFinalPass = false;
+        impl.destroySwapchainFramebuffers(); // drops the overlay set with it
+        if (impl.overlayRenderPass != VK_NULL_HANDLE) {
+            vkDestroyRenderPass(impl.context.device, impl.overlayRenderPass, nullptr);
+            impl.overlayRenderPass = VK_NULL_HANDLE;
+        }
+    }
+
+    VLK_LOG_INFO("Renderer: final swapchain pass overlay mode {}",
+                 overlay ? "enabled" : "disabled");
+}
+
+void Renderer::renderImGui(void* drawData) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::renderImGui called before init; ignoring");
+        return;
+    }
+    impl_->pendingImGuiDrawData = drawData;
+}
+
+void Renderer::waitIdle() const {
+    if (impl_ == nullptr)
+        return;
+    if (impl_->context.device != VK_NULL_HANDLE)
+        VLK_VK_CHECK(vkDeviceWaitIdle(impl_->context.device));
 }
 
 } // namespace vlk

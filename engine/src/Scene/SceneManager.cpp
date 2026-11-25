@@ -21,6 +21,7 @@ void SceneManager::shutdown() {
         currentScene_->destroyTree();
         currentScene_.reset();
     }
+    currentScenePath_.clear();
     pendingPath_.reset();
     root_ = nullptr;
 }
@@ -97,6 +98,7 @@ bool SceneManager::loadScene(const std::filesystem::path& path) {
     }
     scene->resolvePendingConnections(*scene);
     currentScene_ = std::move(scene);
+    currentScenePath_ = fs::normalized(path.string());
     pendingPath_.reset();
 
     VLK_LOG_INFO("Loaded scene '{}' ({})", currentScene_->name(), path.string());

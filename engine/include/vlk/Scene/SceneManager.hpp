@@ -53,12 +53,16 @@ public:
     Node* root() const { return root_; }
     bool hasPendingChange() const { return pendingPath_.has_value(); }
     const std::filesystem::path& pendingScenePath() const { return *pendingPath_; }
+    /// Source path of the currently loaded scene (empty when none was loaded
+    /// or the app built its tree directly). Save Scene writes back here.
+    const std::filesystem::path& currentScenePath() const { return currentScenePath_; }
 
 private:
     SceneManager() = default;
 
     Node* root_ = nullptr;
     std::shared_ptr<Node> currentScene_;
+    std::filesystem::path currentScenePath_;
     std::optional<std::filesystem::path> pendingPath_;
 };
 

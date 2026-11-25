@@ -71,6 +71,14 @@ public:
     /// entries are logged and skipped. Replaces all existing bindings.
     bool loadActionMap(const std::filesystem::path& jsonPath);
 
+    /// Editor/UI gating: when set, action transitions are suppressed this
+    /// frame (no ActionPressed/Released published; wasAction* queries return
+    /// false) and mouse/scroll deltas are zeroed, so the UI's consumed input
+    /// never reaches game logic. Held-state queries still reflect the native
+    /// window. The application sets this each frame (e.g. from the editor's
+    /// wantsMouse()/wantsKeyboard()).
+    void setUIWantsInput(bool wants) { uiWantsInput_ = wants; }
+
 private:
     struct ActionState {
         std::string name;
@@ -102,6 +110,9 @@ private:
     double scrollDeltaAccumY_ = 0.0;
 
     std::unordered_map<uint64_t, ActionState> actions_;
+
+    /// Editor/UI gating flag (see setUIWantsInput).
+    bool uiWantsInput_ = false;
 };
 
 } // namespace vlk

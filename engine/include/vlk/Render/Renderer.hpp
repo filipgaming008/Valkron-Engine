@@ -122,6 +122,53 @@ public:
     /// The currently active pipeline (data view of what the renderer runs).
     const RenderPipeline& pipeline() const;
 
+    // -- Editor (ImGui) overlay support ----------------------------------------
+
+    /// Opaque handshake for the editor's ImGui Vulkan backend — no Vulkan
+    /// types leak: every handle is a void* the editor casts back after
+    /// including the backend headers. Filled by getImGuiBackendInfo().
+    struct ImGuiBackendInfo {
+        void* instance = nullptr;
+        void* physicalDevice = nullptr;
+        void* device = nullptr;
+        void* queue = nullptr;       // graphics queue
+        void* queueFamily = nullptr; // pointer to the graphics queue family index
+        /// The final swapchain render pass — the overlay target ImGui's draw
+        /// data is recorded into (inside endFrame()).
+        void* renderPass = nullptr;
+        uint32_t imageCount = 0;     // swapchain image count
+        uint32_t minImageCount = 0;  // >= 2 (backend requirement)
+        uint32_t msaaSamples = 1;    // sample count of the final pass target
+        uint32_t apiVersion = 0;     // packed Vulkan API version of the instance
+        /// Bumped whenever the pass runtime (render passes, pipelines,
+        /// targets) is rebuilt — consumers pinning GPU objects (the editor's
+        /// ImGui pipeline) re-create them when this changes.
+        uint32_t runtimeGeneration = 0;
+    };
+
+    /// Fills `out` with the renderer's device/swapchain handshake for the
+    /// editor's ImGui backend init. False before init.
+    bool getImGuiBackendInfo(ImGuiBackendInfo& out) const;
+
+    /// Switches the final swapchain pass between clear-on-begin (default) and
+    /// overlay mode: loadOp LOAD + initialLayout PRESENT_SRC so content drawn
+    /// in the same pass lands on top of the previous frame's presented image.
+    /// The first frame after enabling (and after every swapchain recreate)
+    /// still clears — freshly created swapchain images start in the UNDEFINED
+    /// layout. Recreates the render pass + framebuffers; call between frames.
+    /// (Unused by the current editor overlay — see renderImGui.)
+    void setOverlayFinalPass(bool overlay);
+
+    /// Hands ImGui draw data (ImDrawData*, produced by Editor::render) to the
+    /// renderer; endFrame() records it into the final swapchain pass, after
+    /// every pipeline pass has run. Nullptr clears the pending overlay.
+    void renderImGui(void* drawData);
+
+    /// Blocks until all submitted GPU work has completed. Used by the editor
+    /// before tearing down the ImGui backend, whose objects may still be
+    /// referenced by the last frames in flight.
+    void waitIdle() const;
+
 private:
     struct Impl;
     Impl* impl_ = nullptr;

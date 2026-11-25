@@ -16,6 +16,7 @@ class EventBus;
 class Node;
 class SceneManager;
 class PhysicsWorld;
+class Editor;
 struct WindowConfig;
 
 struct VLK_API AppConfig {
@@ -36,6 +37,7 @@ struct VLK_API AppConfig {
 ///     class MyGame : public vlk::Application {
 ///         void onConfigure(vlk::AppConfig& cfg) override { cfg.title = "My Game"; }
 ///         void onInit() override { /* create nodes, load scenes */ }
+///         void onEditorInit(vlk::Editor& editor) override { editor.setScene(&getRootNode()); }
 ///         void onUpdate(float dt) override { /* per-frame game logic */ }
 ///         void onPhysicsUpdate(float fixedDt) override { /* physics/world sim */ }
 ///         void onRender(vlk::CommandBuffer* cmd) override { /* submit draws */ }
@@ -44,7 +46,8 @@ struct VLK_API AppConfig {
 ///
 /// Loop order per frame:
 ///     poll events -> input actions -> queued event dispatch ->
-///     physics steps (fixed) -> onUpdate -> render -> present
+///     physics steps (fixed, while the editor is playing) -> onUpdate ->
+///     render -> editor overlay -> present
 class VLK_API Application {
 public:
     Application();
@@ -60,6 +63,10 @@ protected:
     /// create content here.
     virtual void onInit() {}
     virtual void onShutdown() {}
+    /// The editor shell is ready (ImGui backends initialized against the
+    /// renderer). Wire the scene root into it here:
+    ///     editor.setScene(&getRootNode());
+    virtual void onEditorInit(Editor&) {}
 
     // -- Per-frame hooks -----------------------------------------------------
     /// Called once per frame with the variable frame delta (clamped).
@@ -77,6 +84,9 @@ protected:
     Renderer& getRenderer();
     PhysicsWorld& getPhysicsWorld();
     EventBus& getBus();
+    /// The editor shell (always created by run(); render output overlays the
+    /// final swapchain pass).
+    Editor& getEditor();
 
     /// Persistent tree root: loaded scenes attach here and tick every frame.
     Node& getRootNode();

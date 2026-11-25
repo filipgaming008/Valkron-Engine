@@ -104,6 +104,7 @@ void InputManager::shutdown() {
     // Connection destructors unsubscribe from the bus.
     connections_.clear();
     window_ = nullptr;
+    uiWantsInput_ = false;
     mousePosX_ = 0.0;
     mousePosY_ = 0.0;
     mouseDeltaX_ = 0.0;
@@ -150,6 +151,13 @@ void InputManager::beginFrame() {
         action.releasedThisFrame = !held && action.held;
         action.held = held;
 
+        // UI gating: the editor consumed the input — suppress transitions so
+        // no action events are queued and wasAction* queries report none.
+        if (uiWantsInput_) {
+            action.pressedThisFrame = false;
+            action.releasedThisFrame = false;
+        }
+
         if (action.pressedThisFrame)
             pressed.push_back(ActionPressed{action.id, action.name});
         else if (action.releasedThisFrame)
@@ -163,11 +171,17 @@ void InputManager::beginFrame() {
         bus.publish(event);
 
     // Hand the deltas accumulated during this frame's event processing to the
-    // frame and start a new accumulation window.
-    mouseDeltaX_ = std::exchange(mouseDeltaAccumX_, 0.0);
-    mouseDeltaY_ = std::exchange(mouseDeltaAccumY_, 0.0);
-    scrollDeltaX_ = std::exchange(scrollDeltaAccumX_, 0.0);
-    scrollDeltaY_ = std::exchange(scrollDeltaAccumY_, 0.0);
+    // frame and start a new accumulation window. When the UI consumed the
+    // input, the game receives zeros (the accumulators still drain, so the
+    // motion is not replayed on the next ungated frame).
+    const double pendingMouseX = std::exchange(mouseDeltaAccumX_, 0.0);
+    const double pendingMouseY = std::exchange(mouseDeltaAccumY_, 0.0);
+    const double pendingScrollX = std::exchange(scrollDeltaAccumX_, 0.0);
+    const double pendingScrollY = std::exchange(scrollDeltaAccumY_, 0.0);
+    mouseDeltaX_ = uiWantsInput_ ? 0.0 : pendingMouseX;
+    mouseDeltaY_ = uiWantsInput_ ? 0.0 : pendingMouseY;
+    scrollDeltaX_ = uiWantsInput_ ? 0.0 : pendingScrollX;
+    scrollDeltaY_ = uiWantsInput_ ? 0.0 : pendingScrollY;
 }
 
 // ---------------------------------------------------------------------------

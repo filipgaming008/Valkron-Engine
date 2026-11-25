@@ -2,6 +2,7 @@
 #include <vlk/Core/FileSystem.hpp>
 #include <vlk/Core/Hash.hpp>
 #include <vlk/Core/Log.hpp>
+#include <vlk/Editor/Editor.hpp>
 #include <vlk/Event/EventBus.hpp>
 #include <vlk/Event/EngineEvents.hpp>
 #include <vlk/Input/InputManager.hpp>
@@ -141,6 +142,15 @@ protected:
         getRootNode().addChild(gltfCrate_);
 
         VLK_LOG_INFO("Sandbox initialized (Space = next crate material, Escape = quit)");
+    }
+
+    void onEditorInit(vlk::Editor& editor) override {
+        // The editor inspects the engine root: the loaded scene tree plus any
+        // standalone nodes (the glTF crate). Rendering runs unpaused by
+        // default; the editor's Play control gates physics + node updates.
+        editor.setScene(&getRootNode());
+        editor.setPlaying(true);
+        VLK_LOG_INFO("Sandbox editor attached (hierarchy/inspector over the engine root)");
     }
 
     void onRender(vlk::CommandBuffer* cmd) override {
