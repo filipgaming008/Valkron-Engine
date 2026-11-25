@@ -2,11 +2,16 @@
 
 #include "vlk/Core/Defines.hpp"
 
+#include <glm/glm.hpp>
+
 namespace vlk {
 
 class Window;
 class RenderPipeline;
 class Serializer;
+class CameraNode;
+class GpuMesh;
+struct MeshData;
 
 /// Minimal wrapper around a Vulkan command buffer handed out by
 /// Renderer::beginFrame(). The public API stays Vulkan-free; internal renderer
@@ -72,6 +77,19 @@ public:
     /// scaled to the current framebuffer aspect ratio. Pass 3 positions in NDC.
     void drawDemoTriangle(CommandBuffer* cmd, const float positions[3][4], ClearColor triangleColor);
 
+    /// Sets the camera node whose view/projection feed the scene pass's
+    /// camera UBO (aspect comes from the scene pass target's extent).
+    /// Pass nullptr to draw meshes with an identity view/projection
+    /// (a warning is logged once). The pointer must stay valid.
+    void setCamera(const CameraNode* camera);
+
+    /// Renders one indexed mesh with a per-object model matrix + tint (the
+    /// mesh pipeline: vertex buffers, camera UBO at set 0, push constants).
+    /// Must be called between beginFrame() and endFrame(); geometry is
+    /// recorded into the open (first) scene pass.
+    void drawMesh(CommandBuffer* cmd, const GpuMesh& mesh, const glm::mat4& model,
+                  const glm::vec4& tintColor);
+
     /// Milestone-6: replaces the render pipeline (offscreen targets, post
     /// passes, ...). Validates the pipeline first; on error the current
     /// pipeline stays active and false is returned. Must be called on the
@@ -84,6 +102,12 @@ public:
 private:
     struct Impl;
     Impl* impl_ = nullptr;
+
+    // GpuMesh uses these to manage its GPU-side buffers (id-keyed storage
+    // inside the renderer; the public API stays Vulkan-free).
+    friend class GpuMesh;
+    uint32_t createMesh(const MeshData& data);
+    void destroyMesh(uint32_t meshId);
 };
 
 } // namespace vlk

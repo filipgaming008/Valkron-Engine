@@ -140,6 +140,42 @@ TEST(PhysicsWorld, InvalidHandlesAreSafe) {
     world.step(kDt);
 }
 
+TEST(PhysicsWorld, RaycastFindsBodies) {
+    PhysicsWorld world;
+    ASSERT_TRUE(world.init());
+
+    // Static floor + a sphere floating above it.
+    RigidBodyDesc floorDesc;
+    floorDesc.halfExtents = {10, 0.5f, 10};
+    floorDesc.mass = 0.0f;
+    floorDesc.position = {0, 0, 0};
+    const PhysicsBodyId floorId = world.createBody(floorDesc);
+
+    RigidBodyDesc ballDesc;
+    ballDesc.shape = RigidBodyDesc::Shape::Sphere;
+    ballDesc.radius = 0.5f;
+    ballDesc.position = {0, 5, 0};
+    ballDesc.mass = 1.0f;
+    const PhysicsBodyId ballId = world.createBody(ballDesc);
+
+    // Ray straight down from above the sphere: hits the sphere first.
+    auto hit = world.raycast({0, 10, 0}, {0, -10, 0});
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->bodyId, ballId);
+    EXPECT_NEAR(hit->position.y, 5.5f, 0.01f); // sphere top
+    EXPECT_NEAR(hit->normal.y, 1.0f, 0.01f);
+
+    // Ray that misses everything.
+    EXPECT_FALSE(world.raycast({50, 10, 0}, {50, -10, 0}).has_value());
+
+    // Remove the sphere: the same ray now reaches the floor.
+    world.destroyBody(ballId);
+    hit = world.raycast({0, 10, 0}, {0, -10, 0});
+    ASSERT_TRUE(hit.has_value());
+    EXPECT_EQ(hit->bodyId, floorId);
+    EXPECT_NEAR(hit->position.y, 0.5f, 0.01f); // box top
+}
+
 TEST(RigidBodyNode, SyncsBodyTransformIntoNode) {
     registerNodeType<RigidBodyNode>();
 

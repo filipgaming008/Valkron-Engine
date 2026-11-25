@@ -14,6 +14,11 @@
 #include <Jolt/Physics/Body/BodyInterface.h>
 #include <Jolt/Physics/Collision/Shape/BoxShape.h>
 #include <Jolt/Physics/Collision/Shape/SphereShape.h>
+#include <Jolt/Physics/Body/Body.h>
+#include <Jolt/Physics/Body/BodyLock.h>
+#include <Jolt/Physics/Collision/CastResult.h>
+#include <Jolt/Physics/Collision/RayCast.h>
+#include <Jolt/Physics/Collision/NarrowPhaseQuery.h>
 #include <Jolt/RegisterTypes.h>
 
 #include <unordered_map>
@@ -278,6 +283,36 @@ void PhysicsWorld::setGravity(glm::vec3 gravity) {
     if (!impl_)
         return;
     impl_->system->SetGravity(toJph(gravity));
+}
+
+std::optional<PhysicsWorld::RayHit> PhysicsWorld::raycast(glm::vec3 from, glm::vec3 to) const {
+    if (!impl_)
+        return std::nullopt;
+
+    const JPH::RRayCast ray(toJph(from), toJph(to));
+    JPH::RayCastResult hit;
+    if (!impl_->system->GetNarrowPhaseQuery().CastRay(ray, hit))
+        return std::nullopt;
+
+    RayHit out;
+    out.fraction = hit.mFraction;
+    out.position = from + (to - from) * hit.mFraction;
+
+    // Surface normal via the hit body's shape.
+    JPH::BodyLockRead lock(impl_->system->GetBodyLockInterface(), hit.mBodyID);
+    if (lock.Succeeded()) {
+        const JPH::Body& body = lock.GetBody();
+        out.normal = toGlm(body.GetWorldSpaceSurfaceNormal(hit.mSubShapeID2, toJph(out.position)));
+    }
+
+    // Map the Jolt body back to our handle.
+    for (const auto& [id, bodyId] : impl_->bodies) {
+        if (bodyId == hit.mBodyID) {
+            out.bodyId = id;
+            break;
+        }
+    }
+    return out;
 }
 
 } // namespace vlk

@@ -15,6 +15,10 @@ add_library(Valkron::Valkron ALIAS Valkron)
 
 target_compile_features(Valkron PUBLIC cxx_std_23)
 
+# Vulkan clip space: glm projection matrices map depth to [0, 1] so every glm
+# user (engine, app, tests) agrees with the renderer's depth range and clear.
+target_compile_definitions(Valkron PUBLIC GLM_FORCE_DEPTH_ZERO_TO_ONE)
+
 target_include_directories(Valkron PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 target_compile_definitions(Valkron PRIVATE VLK_BUILD)

@@ -52,6 +52,18 @@ void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
                             const std::filesystem::path& fragmentShaderPath,
                             uint32_t pushConstantSize,
                             const std::vector<VkDescriptorSetLayout>& setLayouts) {
+    init(context, renderPass, vertexShaderPath, fragmentShaderPath, pushConstantSize, setLayouts,
+         /*vertexInput=*/nullptr, /*depthTestAndWrite=*/false);
+}
+
+void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
+                            const std::filesystem::path& vertexShaderPath,
+                            const std::filesystem::path& fragmentShaderPath,
+                            uint32_t pushConstantSize,
+                            const std::vector<VkDescriptorSetLayout>& setLayouts,
+                            const VkPipelineVertexInputStateCreateInfo* vertexInput,
+                            bool depthTestAndWrite,
+                            VkShaderStageFlags pushConstantStages) {
     VkDevice device = context.device;
 
     VkShaderModule vertexModule = createShaderModule(device, vertexShaderPath);
@@ -67,13 +79,12 @@ void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
     stages[1].module = fragmentModule;
     stages[1].pName = "main";
 
-    // Geometry comes from push constants; no vertex buffers or attributes.
-    VkPipelineVertexInputStateCreateInfo vertexInput{};
-    vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vertexInput.vertexBindingDescriptionCount = 0;
-    vertexInput.pVertexBindingDescriptions = nullptr;
-    vertexInput.vertexAttributeDescriptionCount = 0;
-    vertexInput.pVertexAttributeDescriptions = nullptr;
+    // Vertex input: callers either hand in a full description (mesh pipeline)
+    // or none (geometry comes from push constants).
+    VkPipelineVertexInputStateCreateInfo emptyVertexInput{};
+    emptyVertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    if (vertexInput == nullptr)
+        vertexInput = &emptyVertexInput;
 
     VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
     inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
@@ -123,10 +134,11 @@ void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
     colorBlend.attachmentCount = 1;
     colorBlend.pAttachments = &blendAttachment;
 
-    // Layout: an optional vertex-stage push-constant block plus the caller's
-    // descriptor set layouts (post passes hand in their sampled-input set).
+    // Layout: an optional push-constant block (`pushConstantStages`) plus the
+    // caller's descriptor set layouts (post passes hand in their sampled-input
+    // set; the mesh pipeline its camera UBO set).
     VkPushConstantRange pushRange{};
-    pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pushRange.stageFlags = pushConstantStages;
     pushRange.offset = 0;
     pushRange.size = pushConstantSize;
 
@@ -139,17 +151,27 @@ void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
 
     VLK_VK_CHECK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &layout));
 
+    // Depth state: only the mesh pipeline tests/writes depth; disabled
+    // pipelines leave pDepthStencilState null.
+    VkPipelineDepthStencilStateCreateInfo depthStencil{};
+    depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depthStencil.depthTestEnable = depthTestAndWrite ? VK_TRUE : VK_FALSE;
+    depthStencil.depthWriteEnable = depthTestAndWrite ? VK_TRUE : VK_FALSE;
+    depthStencil.depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+    depthStencil.depthBoundsTestEnable = VK_FALSE;
+    depthStencil.stencilTestEnable = VK_FALSE;
+
     VkGraphicsPipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     pipelineInfo.stageCount = static_cast<uint32_t>(stages.size());
     pipelineInfo.pStages = stages.data();
-    pipelineInfo.pVertexInputState = &vertexInput;
+    pipelineInfo.pVertexInputState = vertexInput;
     pipelineInfo.pInputAssemblyState = &inputAssembly;
     pipelineInfo.pTessellationState = nullptr;
     pipelineInfo.pViewportState = &viewportState;
     pipelineInfo.pRasterizationState = &rasterizer;
     pipelineInfo.pMultisampleState = &multisampling;
-    pipelineInfo.pDepthStencilState = nullptr;
+    pipelineInfo.pDepthStencilState = depthTestAndWrite ? &depthStencil : nullptr;
     pipelineInfo.pColorBlendState = &colorBlend;
     pipelineInfo.pDynamicState = &dynamicState;
     pipelineInfo.layout = layout;

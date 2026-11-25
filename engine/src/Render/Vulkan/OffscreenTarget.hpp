@@ -1,16 +1,16 @@
 #pragma once
 
 #include "Context.hpp"
+#include "DepthImage.hpp"
 
 namespace vlk {
 namespace render {
 
 /// Offscreen render target: a device-local color image (VMA-allocated) with a
-/// view for render-pass attachments and a sampler for post-pass inputs.
-/// Depth attachments are not needed for the demo pipeline; the structure
-/// allows adding one later.
+/// view for render-pass attachments and a sampler for post-pass inputs, plus
+/// a matching depth attachment for the mesh pipeline's depth test.
 struct OffscreenTarget {
-    /// Creates the image, view and sampler. `colorFormat` is typically the
+    /// Creates the images, views and sampler. `colorFormat` is typically the
     /// swapchain's format so offscreen and final passes stay compatible.
     void init(const Context& context, uint32_t width, uint32_t height, VkFormat colorFormat);
     void shutdown(const Context& context);
@@ -19,6 +19,7 @@ struct OffscreenTarget {
     VmaAllocation allocation = VK_NULL_HANDLE;
     VkImageView view = VK_NULL_HANDLE;
     VkSampler sampler = VK_NULL_HANDLE;
+    DepthImage depth;
     VkExtent2D extent{};
     VkFormat format = VK_FORMAT_UNDEFINED;
 };

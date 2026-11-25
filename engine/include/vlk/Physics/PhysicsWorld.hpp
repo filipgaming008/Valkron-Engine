@@ -82,6 +82,18 @@ public:
     /// Global gravity (world-space acceleration).
     void setGravity(glm::vec3 gravity);
 
+    /// Result of PhysicsWorld::raycast.
+    struct VLK_API RayHit {
+        PhysicsBodyId bodyId = kInvalidPhysicsBody;
+        glm::vec3 position{0.0f};
+        glm::vec3 normal{0.0f};
+        float fraction = 0.0f; // 0 = at `from`, 1 = at `to`
+    };
+
+    /// Casts a ray from `from` towards `to` (world space); returns the first
+    /// hit body or nullopt.
+    std::optional<RayHit> raycast(glm::vec3 from, glm::vec3 to) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

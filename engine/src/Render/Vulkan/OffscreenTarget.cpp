@@ -71,10 +71,13 @@ void OffscreenTarget::init(const Context& context, uint32_t width, uint32_t heig
     samplerInfo.maxLod = 0.0f;
     VLK_VK_CHECK(vkCreateSampler(context.device, &samplerInfo, nullptr, &sampler));
 
+    depth.init(context, width, height);
+
     VLK_LOG_INFO("Offscreen target created ({}x{})", width, height);
 }
 
 void OffscreenTarget::shutdown(const Context& context) {
+    depth.shutdown(context);
     if (sampler != VK_NULL_HANDLE) {
         vkDestroySampler(context.device, sampler, nullptr);
         sampler = VK_NULL_HANDLE;

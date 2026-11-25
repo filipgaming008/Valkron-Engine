@@ -1,10 +1,13 @@
 #include "vlk/Render/Renderer.hpp"
 
 #include "Vulkan/Context.hpp"
+#include "Vulkan/DepthImage.hpp"
 #include "Vulkan/FrameResources.hpp"
 #include "Vulkan/GraphicsPipeline.hpp"
 #include "Vulkan/OffscreenTarget.hpp"
 #include "Vulkan/Swapchain.hpp"
+#include "vlk/Render/Camera.hpp"
+#include "vlk/Render/Mesh.hpp"
 #include "vlk/Render/RenderPipeline.hpp"
 
 #include "vlk/Core/FileSystem.hpp"
@@ -15,10 +18,12 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -84,6 +89,9 @@ struct Renderer::Impl {
     // targets the swapchain.
     VkRenderPass renderPass = VK_NULL_HANDLE;
     std::vector<VkFramebuffer> framebuffers;
+    /// Depth attachment matching each swapchain image (same indices), built
+    /// and torn down together with the framebuffers.
+    std::vector<render::DepthImage> swapchainDepth;
     /// Present-wait semaphores, one per swapchain image, indexed by the
     /// acquired image index (the presentation engine consumes them per image).
     std::vector<VkSemaphore> presentDone;
@@ -94,6 +102,19 @@ struct Renderer::Impl {
     std::vector<std::string> offscreenTargetNames;
     std::vector<render::OffscreenTarget> offscreenTargets;
 
+    /// Camera data for the mesh pipeline (std140: view + projection). One
+    /// slice per frame in flight inside a single persistently mapped buffer.
+    struct CameraUbo {
+        glm::mat4 view;
+        glm::mat4 proj;
+    };
+
+    /// Push-constant block for the mesh pipeline ({mat4 model; vec4 tint;}).
+    struct MeshPushConstants {
+        glm::mat4 model;
+        glm::vec4 tint;
+    };
+
     struct PassRuntime {
         bool isPost = false;
         int32_t offscreenIndex = -1;                 // -1: renders to the swapchain
@@ -101,6 +122,13 @@ struct Renderer::Impl {
         VkFramebuffer framebuffer = VK_NULL_HANDLE;  // offscreen targets only
         // scene: the app geometry pipeline (64-byte push constants).
         render::GraphicsPipeline geometryPipeline;
+        // scene: the mesh pipeline (vertex input from render::Vertex, camera
+        // UBO at set 0, 80-byte push constants, depth test/write) plus one
+        // camera descriptor set per frame in flight.
+        render::GraphicsPipeline meshPipeline;
+        VkDescriptorSetLayout meshSetLayout = VK_NULL_HANDLE;
+        VkDescriptorPool meshDescriptorPool = VK_NULL_HANDLE;
+        std::array<VkDescriptorSet, render::MAX_FRAMES_IN_FLIGHT> meshCameraSets{};
         // post: fullscreen triangle pipeline plus one descriptor set per
         // input target (combined image sampler); set 0 is bound at draw.
         render::GraphicsPipeline postPipeline;
@@ -109,6 +137,27 @@ struct Renderer::Impl {
         std::vector<VkDescriptorSet> postInputSets;
     };
     std::vector<PassRuntime> passRuntimes;
+
+    // Milestone A1/A2: active camera + uploaded meshes.
+    const CameraNode* camera = nullptr;
+    bool warnedNoCamera = false;
+
+    VkBuffer cameraUboBuffer = VK_NULL_HANDLE;
+    VmaAllocation cameraUboAllocation = VK_NULL_HANDLE;
+    void* cameraUboMapped = nullptr;
+
+    struct MeshBuffers {
+        VkBuffer vertexBuffer = VK_NULL_HANDLE;
+        VmaAllocation vertexAllocation = VK_NULL_HANDLE;
+        VkBuffer indexBuffer = VK_NULL_HANDLE;
+        VmaAllocation indexAllocation = VK_NULL_HANDLE;
+        uint32_t indexCount = 0;
+    };
+    std::unordered_map<uint32_t, MeshBuffers> meshes;
+    uint32_t nextMeshId = 1;
+
+    /// Command pool for one-off staging uploads (mesh creation).
+    VkCommandPool uploadPool = VK_NULL_HANDLE;
 
     ClearColor clearColor;
     CommandBuffer activeCommandBuffer;
@@ -127,9 +176,15 @@ struct Renderer::Impl {
     bool recreateAfterPresent = false;
 
     void createFramebuffers();
+    void destroySwapchainFramebuffers();
     void recreateSwapchain(uint32_t width, uint32_t height);
     void createPresentDone();
     void destroyPresentDone();
+
+    void createCameraUbo();
+    void destroyCameraUbo();
+    void updateCameraUbo(VkExtent2D extent);
+    void destroyAllMeshes();
 
     int32_t indexOfTarget(std::string_view name) const;
     void destroyPipelineRuntime();
@@ -146,12 +201,19 @@ constexpr std::string_view kSwapchainTarget = "swapchain";
 constexpr std::string_view kScenePassKind = "scene";
 constexpr std::string_view kPostPassKind = "post";
 
-// -- Render pass / framebuffers -----------------------------------------------
+// -- Render pass / framebuffers ----------------------------------------------
+
+/// Depth format used by every depth attachment (scene offscreen targets and
+/// the swapchain pass alike).
+constexpr VkFormat kDepthFormat = VK_FORMAT_D32_SFLOAT;
 
 /// Render pass for the presented swapchain image: clears the acquired image
-/// and hands it back to the presentation engine at the end.
-VkRenderPass createSwapchainRenderPass(VkDevice device, VkFormat colorFormat) {
-    VkAttachmentDescription colorAttachment{};
+/// (color + depth) and hands it back to the presentation engine at the end.
+VkRenderPass createSwapchainRenderPass(VkDevice device, VkFormat colorFormat,
+                                       VkFormat depthFormat) {
+    std::array<VkAttachmentDescription, 2> attachments{};
+
+    VkAttachmentDescription& colorAttachment = attachments[0];
     colorAttachment.format = colorFormat;
     colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
     colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -161,19 +223,34 @@ VkRenderPass createSwapchainRenderPass(VkDevice device, VkFormat colorFormat) {
     colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     colorAttachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
+    VkAttachmentDescription& depthAttachment = attachments[1];
+    depthAttachment.format = depthFormat;
+    depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; // nothing samples depth later
+    depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depthAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
     VkAttachmentReference colorReference{};
     colorReference.attachment = 0;
     colorReference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference depthReference{};
+    depthReference.attachment = 1;
+    depthReference.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &colorReference;
+    subpass.pDepthStencilAttachment = &depthReference;
 
     VkRenderPassCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    createInfo.attachmentCount = 1;
-    createInfo.pAttachments = &colorAttachment;
+    createInfo.attachmentCount = static_cast<uint32_t>(attachments.size());
+    createInfo.pAttachments = attachments.data();
     createInfo.subpassCount = 1;
     createInfo.pSubpasses = &subpass;
     createInfo.dependencyCount = 0;
@@ -184,11 +261,15 @@ VkRenderPass createSwapchainRenderPass(VkDevice device, VkFormat colorFormat) {
 }
 
 /// Render pass for an offscreen target: clears (or discards, via the clear
-/// value handed to vkCmdBeginRenderPass) and leaves the image readable by a
-/// later pass's fragment shader. External dependencies make the layout
-/// transitions and the write -> sample ordering explicit.
-VkRenderPass createOffscreenRenderPass(VkDevice device, VkFormat colorFormat) {
-    VkAttachmentDescription colorAttachment{};
+/// values handed to vkCmdBeginRenderPass) and leaves the color image readable
+/// by a later pass's fragment shader. Carries a depth attachment for the mesh
+/// pipeline. External dependencies make the layout transitions and the
+/// write -> sample ordering explicit.
+VkRenderPass createOffscreenRenderPass(VkDevice device, VkFormat colorFormat,
+                                       VkFormat depthFormat) {
+    std::array<VkAttachmentDescription, 2> attachments{};
+
+    VkAttachmentDescription& colorAttachment = attachments[0];
     colorAttachment.format = colorFormat;
     colorAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
     colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -198,35 +279,58 @@ VkRenderPass createOffscreenRenderPass(VkDevice device, VkFormat colorFormat) {
     colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     colorAttachment.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
+    VkAttachmentDescription& depthAttachment = attachments[1];
+    depthAttachment.format = depthFormat;
+    depthAttachment.samples = VK_SAMPLE_COUNT_1_BIT;
+    depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; // nothing samples depth later
+    depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    depthAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
     VkAttachmentReference colorReference{};
     colorReference.attachment = 0;
     colorReference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference depthReference{};
+    depthReference.attachment = 1;
+    depthReference.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
     VkSubpassDescription subpass{};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &colorReference;
+    subpass.pDepthStencilAttachment = &depthReference;
 
     std::array<VkSubpassDependency, 2> dependencies{};
-    // Before the pass: color attachment output may start.
+    // Before the pass: attachment writes may start (color output and the
+    // depth early-tests that perform the clear).
     dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     dependencies[0].dstSubpass = 0;
-    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
     dependencies[0].srcAccessMask = 0;
-    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    // After the pass: fragment shaders of later passes sample the target.
+    dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+    dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    // After the pass: fragment shaders of later passes sample the color
+    // target; color and depth writes must be complete first.
     dependencies[1].srcSubpass = 0;
     dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                   VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     dependencies[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
     dependencies[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 
     VkRenderPassCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-    createInfo.attachmentCount = 1;
-    createInfo.pAttachments = &colorAttachment;
+    createInfo.attachmentCount = static_cast<uint32_t>(attachments.size());
+    createInfo.pAttachments = attachments.data();
     createInfo.subpassCount = 1;
     createInfo.pSubpasses = &subpass;
     createInfo.dependencyCount = static_cast<uint32_t>(dependencies.size());
@@ -237,13 +341,15 @@ VkRenderPass createOffscreenRenderPass(VkDevice device, VkFormat colorFormat) {
     return renderPass;
 }
 
-VkFramebuffer createFramebuffer(VkDevice device, VkRenderPass renderPass, VkImageView view,
+VkFramebuffer createFramebuffer(VkDevice device, VkRenderPass renderPass,
+                                 VkImageView colorView, VkImageView depthView,
                                  VkExtent2D extent) {
+    const std::array<VkImageView, 2> attachments = {colorView, depthView};
     VkFramebufferCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
     createInfo.renderPass = renderPass;
-    createInfo.attachmentCount = 1;
-    createInfo.pAttachments = &view;
+    createInfo.attachmentCount = static_cast<uint32_t>(attachments.size());
+    createInfo.pAttachments = attachments.data();
     createInfo.width = extent.width;
     createInfo.height = extent.height;
     createInfo.layers = 1;
@@ -361,10 +467,21 @@ void Renderer::Impl::createFramebuffers() {
     const std::vector<VkImageView>& views = swapchain.views;
     const VkExtent2D extent = swapchain.extent;
 
-    destroyFramebuffers(device, framebuffers);
+    destroySwapchainFramebuffers();
+    swapchainDepth.resize(views.size());
     framebuffers.resize(views.size());
-    for (size_t index = 0; index < views.size(); ++index)
-        framebuffers[index] = createFramebuffer(device, renderPass, views[index], extent);
+    for (size_t index = 0; index < views.size(); ++index) {
+        swapchainDepth[index].init(context, extent.width, extent.height, kDepthFormat);
+        framebuffers[index] = createFramebuffer(device, renderPass, views[index],
+                                                swapchainDepth[index].view, extent);
+    }
+}
+
+void Renderer::Impl::destroySwapchainFramebuffers() {
+    destroyFramebuffers(context.device, framebuffers);
+    for (render::DepthImage& depth : swapchainDepth)
+        depth.shutdown(context);
+    swapchainDepth.clear();
 }
 
 void Renderer::Impl::destroyPresentDone() {
@@ -392,6 +509,80 @@ int32_t Renderer::Impl::indexOfTarget(std::string_view name) const {
     return -1;
 }
 
+// -- Camera UBO ----------------------------------------------------------------
+
+/// One persistently mapped UBO with a slice per frame in flight; beginFrame()
+/// rewrites the active slice from the camera and flushes it for the GPU.
+void Renderer::Impl::createCameraUbo() {
+    VLK_VERIFY(cameraUboBuffer == VK_NULL_HANDLE, "Camera UBO already created");
+
+    const VkDeviceSize size = static_cast<VkDeviceSize>(sizeof(CameraUbo)) *
+                              render::MAX_FRAMES_IN_FLIGHT;
+    VkBufferCreateInfo bufferInfo{};
+    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferInfo.size = size;
+    bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo allocationInfo{};
+    allocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
+    allocationInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                           VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo allocationResult{};
+    VLK_VK_CHECK(vmaCreateBuffer(context.allocator, &bufferInfo, &allocationInfo,
+                                 &cameraUboBuffer, &cameraUboAllocation, &allocationResult));
+    cameraUboMapped = allocationResult.pMappedData;
+}
+
+void Renderer::Impl::destroyCameraUbo() {
+    if (cameraUboBuffer != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(context.allocator, cameraUboBuffer, cameraUboAllocation);
+        cameraUboBuffer = VK_NULL_HANDLE;
+        cameraUboAllocation = VK_NULL_HANDLE;
+        cameraUboMapped = nullptr;
+    }
+}
+
+void Renderer::Impl::updateCameraUbo(VkExtent2D extent) {
+    CameraUbo data{};
+    if (camera != nullptr) {
+        data.view = camera->view();
+        const float aspect = extent.height > 0
+            ? static_cast<float>(extent.width) / static_cast<float>(extent.height)
+            : 1.0f;
+        data.proj = camera->projection(aspect);
+    } else {
+        data.view = glm::mat4(1.0f);
+        data.proj = glm::mat4(1.0f);
+        if (!warnedNoCamera) {
+            VLK_LOG_WARN("Renderer: no camera set (setCamera); meshes draw with an identity "
+                         "view/projection");
+            warnedNoCamera = true;
+        }
+    }
+
+    const VkDeviceSize offset = static_cast<VkDeviceSize>(frameIndex) * sizeof(CameraUbo);
+    std::memcpy(static_cast<std::uint8_t*>(cameraUboMapped) + offset, &data, sizeof(CameraUbo));
+    vmaFlushAllocation(context.allocator, cameraUboAllocation, offset, sizeof(CameraUbo));
+}
+
+// -- Mesh storage ----------------------------------------------------------------
+
+/// Frees every registered mesh. Must run with the device idle (shutdown path;
+/// GpuMesh::destroy waits first on its own).
+void Renderer::Impl::destroyAllMeshes() {
+    if (meshes.empty())
+        return;
+    if (context.device != VK_NULL_HANDLE)
+        VLK_VK_CHECK(vkDeviceWaitIdle(context.device));
+    for (auto& [id, meshBuffers] : meshes) {
+        vmaDestroyBuffer(context.allocator, meshBuffers.vertexBuffer, meshBuffers.vertexAllocation);
+        vmaDestroyBuffer(context.allocator, meshBuffers.indexBuffer, meshBuffers.indexAllocation);
+    }
+    meshes.clear();
+    nextMeshId = 1;
+}
+
 /// Tears down all per-pass GPU state and offscreen targets. Must run with the
 /// device idle (shutdown path or recreateSwapchain/applyPipeline wait first).
 void Renderer::Impl::destroyPipelineRuntime() {
@@ -400,6 +591,7 @@ void Renderer::Impl::destroyPipelineRuntime() {
     for (PassRuntime& runtime : passRuntimes) {
         runtime.geometryPipeline.shutdown(context);
         runtime.postPipeline.shutdown(context);
+        runtime.meshPipeline.shutdown(context);
         if (runtime.postDescriptorPool != VK_NULL_HANDLE) {
             // Descriptor sets are freed with their pool.
             vkDestroyDescriptorPool(device, runtime.postDescriptorPool, nullptr);
@@ -409,6 +601,16 @@ void Renderer::Impl::destroyPipelineRuntime() {
             vkDestroyDescriptorSetLayout(device, runtime.postSetLayout, nullptr);
             runtime.postSetLayout = VK_NULL_HANDLE;
         }
+        if (runtime.meshDescriptorPool != VK_NULL_HANDLE) {
+            // Descriptor sets are freed with their pool.
+            vkDestroyDescriptorPool(device, runtime.meshDescriptorPool, nullptr);
+            runtime.meshDescriptorPool = VK_NULL_HANDLE;
+        }
+        if (runtime.meshSetLayout != VK_NULL_HANDLE) {
+            vkDestroyDescriptorSetLayout(device, runtime.meshSetLayout, nullptr);
+            runtime.meshSetLayout = VK_NULL_HANDLE;
+        }
+        runtime.meshCameraSets.fill(VK_NULL_HANDLE);
         if (runtime.framebuffer != VK_NULL_HANDLE) {
             vkDestroyFramebuffer(device, runtime.framebuffer, nullptr);
             runtime.framebuffer = VK_NULL_HANDLE;
@@ -455,7 +657,8 @@ void Renderer::Impl::createPipelineRuntime() {
 
         // Swapchain passes share the present render pass and per-image
         // framebuffers; offscreen passes get their own render pass (final
-        // layout: samplable) plus a single framebuffer.
+        // layout: samplable, plus a depth attachment) plus a single
+        // framebuffer.
         VkRenderPass targetRenderPass = VK_NULL_HANDLE;
         if (desc.target == kSwapchainTarget) {
             runtime.offscreenIndex = -1;
@@ -463,10 +666,12 @@ void Renderer::Impl::createPipelineRuntime() {
         } else {
             runtime.offscreenIndex = indexOfTarget(desc.target);
             VLK_VERIFY(runtime.offscreenIndex >= 0, "Offscreen target '{}' missing", desc.target);
-            const render::OffscreenTarget& target = offscreenTargets[static_cast<size_t>(runtime.offscreenIndex)];
-            targetRenderPass = createOffscreenRenderPass(device, target.format);
+            const render::OffscreenTarget& target =
+                offscreenTargets[static_cast<size_t>(runtime.offscreenIndex)];
+            targetRenderPass = createOffscreenRenderPass(device, target.format, kDepthFormat);
             runtime.renderPass = targetRenderPass;
-            runtime.framebuffer = createFramebuffer(device, targetRenderPass, target.view, target.extent);
+            runtime.framebuffer = createFramebuffer(device, targetRenderPass, target.view,
+                                                    target.depth.view, target.extent);
         }
 
         const std::filesystem::path vertexPath = fs::Paths::assetPath(desc.vertexShader + ".spv");
