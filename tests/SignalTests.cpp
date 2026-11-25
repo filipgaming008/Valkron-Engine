@@ -97,9 +97,9 @@ TEST(NodeSignals, ConnectionSerializationRoundTrip) {
     const std::string json = JsonSerializer::toJson(tree);
     EXPECT_NE(json.find("\"connections\""), std::string::npos);
 
-    // Load into a fresh pair and resolve. Slots are code-registered: the
-    // loaded receiver needs its "react" slot wired by code (a script or the
-    // application), exactly like the original receiver had.
+    // Load into a fresh tree. The load itself recreates the receiver child;
+    // slots are code-registered (typically by a script's onStart), so the
+    // application binds the "react" slot onto the loaded node, then resolves.
     auto loadedSender = std::static_pointer_cast<WireNode>(
         NodeTypeRegistry::get().createNode("WireNode"));
     SerializeNode parsed;
@@ -107,9 +107,9 @@ TEST(NodeSignals, ConnectionSerializationRoundTrip) {
     Serializer load(parsed, false);
     loadedSender->vlkSerialize(load);
 
-    auto loadedReceiver = std::make_shared<WireNode>("receiver");
-    loadedReceiver->addSlot("react", [&loadedReceiver] { loadedReceiver->counter += 1; });
-    loadedSender->addChild(loadedReceiver);
+    auto* loadedReceiver = static_cast<WireNode*>(loadedSender->findChild("receiver", true));
+    ASSERT_NE(loadedReceiver, nullptr);
+    loadedReceiver->addSlot("react", [loadedReceiver] { loadedReceiver->counter += 1; });
     loadedSender->resolvePendingConnections(*loadedSender);
 
     loadedReceiver->counter = 0;

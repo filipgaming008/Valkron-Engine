@@ -161,16 +161,16 @@ TEST_F(WidgetTree, SliderDragAndClamp) {
     slider->signal("value_changed").connect([&] { changes.push_back(slider->value); });
 
     slider->setValue(0.5f, false);
-    publishMouseMove(100, 10);   // hover middle
-    publishMouseClick();          // press -> starts drag at value 0.5
+    publishMouseMove(100, 10);          // hover middle
+    EventBus::get().publish(MouseButtonPressed{0, 0, 0}); // press DOWN: drag starts
     EXPECT_FLOAT_EQ(slider->value, 0.5f);
 
-    publishMouseMove(0, 10);      // drag to far left
+    publishMouseMove(0, 10);            // drag to far left
     EXPECT_FLOAT_EQ(slider->value, 0.0f);
-    publishMouseMove(500, 10);    // drag past the right edge -> clamps
+    publishMouseMove(500, 10);          // drag past the right edge -> clamps
     EXPECT_FLOAT_EQ(slider->value, 1.0f);
 
-    EventBus::get().publish(MouseButtonReleased{0, 0, 0});
+    EventBus::get().publish(MouseButtonReleased{0, 0, 0}); // release: drag ends
     EXPECT_FALSE(slider->pressed);
 
     ASSERT_EQ(changes.size(), 3u); // 0.5, 0.0, 1.0
@@ -211,6 +211,8 @@ TEST_F(WidgetTree, SerializationRoundTrip) {
     auto* loadedButton = dynamic_cast<Button*>(loaded->children()[0].get());
     ASSERT_NE(loadedButton, nullptr);
     EXPECT_EQ(loadedButton->name(), "start");
-    EXPECT_EQ(loadedButton->normalColor, glm::vec4(1, 0, 0, 1));
+    // Theme colors (normalColor etc.) are code-side constants; per-instance
+    // tinting serializes through "color".
+    EXPECT_EQ(loadedButton->color, button->color);
     EXPECT_EQ(loadedButton->anchors, glm::vec4(0.5f, 0.5f, 0.5f, 0.5f));
 }

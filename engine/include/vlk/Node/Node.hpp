@@ -181,6 +181,7 @@ private:
     };
 
     void invokeSlotByHash(uint64_t nameHash);
+    void destroyCascade();
 
     std::string name_;
     uint64_t nameHash_ = 0;

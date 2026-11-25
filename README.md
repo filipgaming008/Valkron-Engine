@@ -17,11 +17,11 @@ Milestones:
 - [x] 3. Node system: hierarchy, attachable scripts, lifecycle, registries
 - [x] 4. Scene system: JSON manifests, changeScene, prefab instancing
 - [x] 5. Physics: Jolt integration, RigidBodyNode, fixed-timestep sync
-- [ ] 6. Modifiable render pipelines (JSON manifests + builder API)
+- [x] 6. Modifiable render pipelines: JSON manifests + builder API, offscreen targets, post pass
 - [x] 7a. Audio: miniaudio device, clip cache, AudioSourceNode
 - [x] 7b. UI widget framework: Panel/Button/CheckBox/Slider/ProgressBar (logic + events; visual quads/text rendering pending)
 - [x] 8a. Signal graph: node signals/slots, connections serialized in scenes
-- [ ] 8b. Docs refresh + sample polish
+- [x] 8b. Docs refresh + sample polish
 
 ## Layout
 
@@ -152,8 +152,10 @@ std::string json = vlk::JsonSerializer::toJson(tree);
 
 Vulkan behind an opaque facade (`vlk/Render/Renderer.hpp`). The render
 pipeline is data: passes (scene/post) come from a JSON manifest
-(`render_pipeline.json`) or the `RenderPipelineBuilder` API — insert,
-remove, and reorder passes without touching C++.
+(`app/assets/render_pipeline.json`) or the `vlk::RenderPipelineBuilder`
+API — insert, remove, and reorder passes without touching C++. Post
+passes sample offscreen targets; the demo manifest chains scene →
+vignette/tint post pass.
 
 ## License / dependencies
 

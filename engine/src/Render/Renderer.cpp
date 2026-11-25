@@ -13,6 +13,7 @@
 #include "vlk/Window/Window.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <format>

@@ -16,10 +16,11 @@ Node::Node(std::string_view name)
 
 Node::~Node() {
     // Explicit destroyTree() is the normal path; this is a safety net.
+    // Cascade without detaching (children are about to be destroyed anyway
+    // with this node's children_ vector).
     for (auto& child : children_) {
-        if (child->isStarted()) {
-            child->destroyTree();
-        }
+        if (child->isStarted())
+            child->destroyCascade();
     }
 }
 
@@ -179,15 +180,19 @@ void Node::startTree() {
 }
 
 void Node::destroyTree() {
-    if (!started_) {
-        // Still not started: just detach from the parent.
-        detachFromParent();
-        return;
-    }
+    destroyCascade();
+    detachFromParent();
+}
 
+void Node::destroyCascade() {
+    if (!started_)
+        return;
+
+    // Children first. Never detach during the cascade: detachChild() erases
+    // from the parent's children_ vector, and the caller may be iterating it.
     for (auto& child : children_) {
         if (child->started_)
-            child->destroyTree();
+            child->destroyCascade();
     }
 
     onDestroy();
@@ -199,7 +204,6 @@ void Node::destroyTree() {
     removingScripts_.clear();
 
     started_ = false;
-    detachFromParent();
 }
 
 // -- Ticks -------------------------------------------------------------------

@@ -18,6 +18,7 @@ add_executable(ValkronTests
     PhysicsTests.cpp
     SignalTests.cpp
     UITests.cpp
+    AudioTests.cpp
 )
 target_compile_features(ValkronTests PRIVATE cxx_std_23)
 target_link_libraries(ValkronTests PRIVATE Valkron::Valkron gtest_main)

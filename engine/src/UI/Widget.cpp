@@ -13,10 +13,14 @@ namespace vlk {
 // -- Layout ------------------------------------------------------------------
 
 void WidgetNode::layout(const UIRect& parentRect) {
+    // Godot-style anchors+offsets: each edge = anchored corner position plus
+    // its offset (offsets.x/y = distance from min corner, offsets.z/w =
+    // distance from max corner; equal anchors => offsets.z/w are measured
+    // from the same edge as x/y).
     const float minX = parentRect.x + anchors.x * parentRect.width + offsets.x;
     const float minY = parentRect.y + anchors.y * parentRect.height + offsets.y;
-    const float maxX = parentRect.x + anchors.z * parentRect.width - offsets.z;
-    const float maxY = parentRect.y + anchors.w * parentRect.height - offsets.w;
+    const float maxX = parentRect.x + anchors.z * parentRect.width + offsets.z;
+    const float maxY = parentRect.y + anchors.w * parentRect.height + offsets.w;
 
     rect.x = minX;
     rect.y = minY;
@@ -161,9 +165,8 @@ void Slider::onMouseDown(glm::vec2 point) {
     setValue(valueAtPoint(point));
 }
 
-void Slider::onMouseUp(glm::vec2 point) {
-    if (dragging_)
-        setValue(valueAtPoint(point));
+void Slider::onMouseUp(glm::vec2) {
+    // The value stays where the last drag position left it.
     dragging_ = false;
     pressed = false;
 }
