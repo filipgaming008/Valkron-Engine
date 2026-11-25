@@ -9,6 +9,8 @@
 #include "vlk/Node/Node.hpp"
 #include "vlk/Node/NodeTypeRegistry.hpp"
 #include "vlk/Node/TransformNode.hpp"
+#include "vlk/Physics/PhysicsWorld.hpp"
+#include "vlk/Physics/RigidBodyNode.hpp"
 #include "vlk/Render/Renderer.hpp"
 #include "vlk/Scene/SceneManager.hpp"
 #include "vlk/Window/Window.hpp"
@@ -21,6 +23,7 @@ struct Application::Systems {
     std::unique_ptr<Window> window;
     std::unique_ptr<InputManager> input;
     std::unique_ptr<Renderer> renderer;
+    std::unique_ptr<PhysicsWorld> physics;
     EventBus::Connection windowClosed;
     EventBus::Connection windowResized;
 };
@@ -35,6 +38,7 @@ const Window& Application::getWindow() const { return *systems_->window; }
 InputManager& Application::getInput() { return *systems_->input; }
 Renderer& Application::getRenderer() { return *systems_->renderer; }
 EventBus& Application::getBus() { return EventBus::get(); }
+PhysicsWorld& Application::getPhysicsWorld() { return *systems_->physics; }
 Node& Application::getRootNode() { return *rootNode_; }
 SceneManager& Application::getSceneManager() { return SceneManager::get(); }
 
@@ -87,8 +91,13 @@ int Application::run() {
     rootNode_->startTree(); // marks the tree active so attached scenes start
     SceneManager::get().init(rootNode_.get());
 
+    // Fixed-timestep physics world (bodies are created by node onStart).
+    systems_->physics = std::make_unique<PhysicsWorld>();
+    systems_->physics->init();
+
     // Register engine builtin node types for scene manifests.
     registerNodeType<TransformNode>();
+    registerNodeType<RigidBodyNode>();
 
     systems_->renderer = std::make_unique<Renderer>();
     if (!systems_->renderer->init(*systems_->window)) {
@@ -132,9 +141,11 @@ int Application::run() {
         systems_->input->beginFrame();
         getBus().dispatch();
 
-        // Fixed-timestep physics: scene tree first, then app hook.
+        // Fixed-timestep physics: simulate the world, then let nodes react
+        // (bodies sync their transforms), then the app hook.
         accumulator += dt;
         while (accumulator >= fixedDt && running_) {
+            systems_->physics->step(fixedDt);
             rootNode_->physicsUpdate(fixedDt);
             onPhysicsUpdate(fixedDt);
             accumulator -= fixedDt;
@@ -163,6 +174,7 @@ int Application::run() {
 
     SceneManager::get().shutdown();
     rootNode_.reset();
+    systems_->physics->shutdown();
     systems_->renderer->shutdown();
     systems_->input->shutdown();
     systems_->window->destroy();

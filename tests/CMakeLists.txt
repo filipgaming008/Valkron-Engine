@@ -14,6 +14,7 @@ add_executable(ValkronTests
     FileSystemTests.cpp
     CoreTests.cpp
     TransformNodeTests.cpp
+    PhysicsTests.cpp
     SceneManagerTests.cpp
 )
 target_compile_features(ValkronTests PRIVATE cxx_std_23)

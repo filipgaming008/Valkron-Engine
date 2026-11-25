@@ -27,5 +27,9 @@
 // Scenes
 #include "vlk/Scene/SceneManager.hpp"
 
+// Physics
+#include "vlk/Physics/PhysicsWorld.hpp"
+#include "vlk/Physics/RigidBodyNode.hpp"
+
 // Application
 #include "vlk/Application/Application.hpp"

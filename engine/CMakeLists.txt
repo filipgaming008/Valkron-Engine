@@ -64,6 +64,13 @@ add_library(vlk_vma STATIC "${CMAKE_CURRENT_SOURCE_DIR}/src/ThirdParty/vma_impl.
 target_include_directories(vlk_vma PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/vendor/vma/include")
 target_link_libraries(vlk_vma PUBLIC vlk_volk)
 
+# Jolt Physics (vendored; Jolt.cmake defines the static target itself).
+# It resets CMAKE_CXX_STANDARD to 17 for its own sources — save/restore ours.
+set(VLK_CXX_STANDARD_SAVE "${CMAKE_CXX_STANDARD}")
+set(PHYSICS_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/vendor/jolt")
+include("${CMAKE_CURRENT_SOURCE_DIR}/vendor/jolt/Jolt/Jolt.cmake")
+set(CMAKE_CXX_STANDARD "${VLK_CXX_STANDARD_SAVE}")
+
 target_link_libraries(Valkron
     PUBLIC
         glm::glm
@@ -74,4 +81,5 @@ target_link_libraries(Valkron
         vlk_json
         vlk_volk
         vlk_vma
+        Jolt::Jolt
 )

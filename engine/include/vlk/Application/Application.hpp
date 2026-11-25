@@ -15,6 +15,7 @@ class CommandBuffer;
 class EventBus;
 class Node;
 class SceneManager;
+class PhysicsWorld;
 struct WindowConfig;
 
 struct VLK_API AppConfig {
@@ -74,6 +75,7 @@ protected:
     const Window& getWindow() const;
     InputManager& getInput();
     Renderer& getRenderer();
+    PhysicsWorld& getPhysicsWorld();
     EventBus& getBus();
 
     /// Persistent tree root: loaded scenes attach here and tick every frame.
