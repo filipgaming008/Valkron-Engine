@@ -35,3 +35,6 @@
 [submodule "engine/vendor/sol2"]
 	path = engine/vendor/sol2
 	url = https://github.com/ThePhD/sol2
+[submodule "engine/vendor/imguizmo"]
+	path = engine/vendor/imguizmo
+	url = https://github.com/CedricGuillemet/ImGuizmo
