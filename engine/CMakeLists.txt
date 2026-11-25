@@ -97,6 +97,25 @@ add_library(vlk_sol2 INTERFACE)
 target_include_directories(vlk_sol2 SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/sol2/include")
 target_link_libraries(vlk_sol2 INTERFACE vlk_lua)
 
+# Dear ImGui (docking branch) + Vulkan/GLFW backends
+add_library(vlk_imgui STATIC
+    vendor/imgui/imgui.cpp
+    vendor/imgui/imgui_draw.cpp
+    vendor/imgui/imgui_tables.cpp
+    vendor/imgui/imgui_widgets.cpp
+    vendor/imgui/backends/imgui_impl_glfw.cpp
+    vendor/imgui/backends/imgui_impl_vulkan.cpp
+)
+target_include_directories(vlk_imgui SYSTEM PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/imgui"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/imgui/backends"
+)
+target_compile_definitions(vlk_imgui PUBLIC
+    ImDrawIdx=unsigned          # 16-bit indices default; Vulkan backend warns otherwise
+    IMGUI_IMPL_VULKAN_USE_VOLK  # backend resolves Vulkan functions through volk
+)
+target_link_libraries(vlk_imgui PUBLIC vlk_volk glfw)
+
 # Jolt Physics (vendored; Jolt.cmake defines the static target itself).
 # It resets CMAKE_CXX_STANDARD to 17 for its own sources — save/restore ours.
 set(VLK_CXX_STANDARD_SAVE "${CMAKE_CXX_STANDARD}")
@@ -116,5 +135,6 @@ target_link_libraries(Valkron
         vlk_vma
         vlk_miniaudio
         vlk_sol2
+        vlk_imgui
         Jolt::Jolt
 )
