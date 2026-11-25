@@ -22,6 +22,7 @@ Milestones:
 - [x] 7b. UI widget framework: Panel/Button/CheckBox/Slider/ProgressBar (logic + events; visual quads/text rendering pending)
 - [x] 8a. Signal graph: node signals/slots, connections serialized in scenes
 - [x] 8b. Docs refresh + sample polish
+- [x] A0. Cross-platform hardening: VALKRON_STATIC, MSVC conformance, CI matrix (linux+windows+asan)
 
 ## Layout
 
@@ -38,12 +39,30 @@ tests/         GoogleTest unit tests
 ## Building
 
 Requires CMake 3.28+, Ninja, a C++23 compiler, and the Vulkan SDK headers
-(`glslangValidator` is used to compile engine shaders).
+(`glslangValidator` compiles the engine shaders; CI builds without it skip
+shader compilation).
+
+**Linux**
 
 ```sh
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+sudo apt install ninja-build glslang-tools libx11-dev libxrandr-dev \
+  libxinerama-dev libxcursor-dev libxi-dev libwayland-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
 ```
+
+**Windows** (VS 2022 + [Vulkan SDK](https://vulkan.lunarg.com/))
+
+```sh
+git submodule update --init --recursive
+cmake -S . -B build -DVALKRON_STATIC=ON
+cmake --build build --config Debug
+```
+
+Windows builds the engine **static** by default (`VALKRON_STATIC=ON` — set
+it OFF on Linux for the shared build). CI (`.github/workflows/ci.yml`)
+builds and runs the headless test suite on both platforms on every push.
 
 Artifacts:
 
