@@ -85,14 +85,15 @@ protected:
         sphereMesh_ = vlk::GpuMesh::create(getRenderer(), vlk::makeSphereMesh(0.5f));
         floorMesh_ = vlk::GpuMesh::create(getRenderer(), vlk::makePlaneMesh({10.0f, 10.0f}));
 
-        // Procedural checker texture (8x8 tiles, generated in code — no asset
-        // file needed): white / warm gray quadrants.
+        // Procedural checker texture (8x8 tiles at 1px = an 8x8 checkerboard
+        // across the 20m plane -> 2.5m tiles), generated in code — no asset
+        // file needed.
         constexpr uint32_t checkerSize = 8;
         std::array<uint8_t, checkerSize * checkerSize * 4> checkerPixels{};
         for (uint32_t y = 0; y < checkerSize; ++y) {
             for (uint32_t x = 0; x < checkerSize; ++x) {
-                const bool dark = ((x / 4) + (y / 4)) % 2 == 0;
-                const uint8_t shade = dark ? 230 : 150;
+                const bool dark = (x + y) % 2 == 0;
+                const uint8_t shade = dark ? 120 : 235;
                 const size_t offset = (y * checkerSize + x) * 4;
                 checkerPixels[offset + 0] = shade;
                 checkerPixels[offset + 1] = shade;
