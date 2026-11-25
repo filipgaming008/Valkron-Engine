@@ -1,25 +1,27 @@
 # Valkron Engine
 
 A C++23 game/graphics framework with a node-based scene architecture,
-attachable C++ scripts, an event-driven input system, a Vulkan-first
-renderer, and data-driven serialization for scenes, assets and pipelines.
+attachable C++ scripts, an event-driven input system, a Vulkan renderer,
+Jolt physics, miniaudio audio, UI widgets, and data-driven serialization
+for scenes, assets and pipelines.
 
 ## Status
 
-The framework is being rebuilt from the ground up (the old OpenGL 0.0.1
-engine lives in git history under `043df30 Pre-rewrite snapshot`). See the
-[rewrite plan](docs/rewrite-plan.md) for the target architecture.
+The framework was rebuilt from the ground up (the old OpenGL 0.0.1 engine
+lives in git history under `043df30 Pre-rewrite snapshot`).
 
 Milestones:
 
 - [x] 1. Core: logging, asserts, filesystem, StringId, EventBus, serializer (tree + JSON)
 - [x] 2. Vulkan renderer foundation: context, swapchain, frame sync, demo pipeline
 - [x] 3. Node system: hierarchy, attachable scripts, lifecycle, registries
-- [ ] 4. Asset system + scene manager (manifests, changeScene, prefab instancing)
-- [ ] 5. Physics (Jolt) with fixed-timestep integration
+- [x] 4. Scene system: JSON manifests, changeScene, prefab instancing
+- [x] 5. Physics: Jolt integration, RigidBodyNode, fixed-timestep sync
 - [ ] 6. Modifiable render pipelines (JSON manifests + builder API)
-- [ ] 7. Audio (miniaudio) + UI widget set
-- [ ] 8. Signal graph (node-to-node wiring), docs, sample game polish
+- [x] 7a. Audio: miniaudio device, clip cache, AudioSourceNode
+- [x] 7b. UI widget framework: Panel/Button/CheckBox/Slider/ProgressBar (logic + events; visual quads/text rendering pending)
+- [x] 8a. Signal graph: node signals/slots, connections serialized in scenes
+- [ ] 8b. Docs refresh + sample polish
 
 ## Layout
 
@@ -47,7 +49,7 @@ Artifacts:
 
 - `build/engine/libValkron.so` — the engine
 - `build/bin/Sandbox` — sample app (assets copied next to it)
-- `build/tests/ValkronTests` — unit tests (`ctest --test-dir build/tests`)
+- `build/bin/ValkronTests` — unit tests (`./build/bin/ValkronTests`)
 
 ## Running the sample
 
@@ -71,9 +73,8 @@ public:
     VLK_NODE_TYPE(Player, "Player")
     float speed = 4.0f;
     void vlkSerializeProperties(vlk::Serializer& s) override {
-        Node::vlkSerialize(s);          // base data (name, enabled, scripts, children)
-        s.field("speed", speed);        // your properties
-    }
+        s.field("speed", speed);        // your properties (base data is
+    }                                   // serialized by Node::vlkSerialize)
     void onUpdate(float dt) override { /* per-frame logic */ }
 };
 
@@ -93,6 +94,17 @@ Standard lifecycle hooks (nodes and scripts):
 `onStart` (entered an active tree) → `onUpdate(dt)` per frame →
 `onPhysicsUpdate(fixedDt)` at the fixed rate → `onDestroy`.
 
+### Signals and slots
+
+Nodes communicate through named signals/slots — and connections serialize
+into scene files:
+
+```cpp
+button->connect(menu.get(), "pressed", "startGame");
+// in a scene manifest:
+// "connections": [{ "signal": "pressed", "to": "menu_controller", "slot": "startGame" }]
+```
+
 ### Events and input
 
 All input flows through the typed `vlk::EventBus` — key presses, mouse
@@ -103,13 +115,32 @@ getBus().subscribe<vlk::KeyPressed>([](const vlk::KeyPressed& e) {
     return false; // true = consumed, stops other listeners
 });
 
-getInput().loadActionMap(vlk::Paths::assetPath("actions.json"));
+getInput().loadActionMap(vlk::fs::Paths::assetPath("actions.json"));
 // {"actions": { "jump": { "keys": ["Space"], "mouse": [] } }}
 ```
 
+### Physics
+
+Bodies are nodes: `vlk::RigidBodyNode` creates a Jolt body in `onStart`,
+syncs its transform at the fixed rate, and removes it in `onDestroy`.
+Declare them directly in scene files (`"shape"`, `"mass"`, `"velocity"`, ...).
+
+### Audio
+
+`vlk::AudioSourceNode` plays clips via the miniaudio-backed
+`vlk::AudioDevice` (WAV/MP3/OGG/FLAC); clips are path-cached assets.
+
+### UI
+
+`vlk::WidgetNode` derives from `TransformNode`: anchor/offset-based layout,
+hit-testing, focus, and widget state. Stock widgets: `Panel`, `Button`,
+`CheckBox`, `Slider`, `ProgressBar` — all serialize into scenes and emit
+signals (`"pressed"`, `"toggled"`, `"value_changed"`).
+
 ### Serialization
 
-One reflection path backs JSON scenes, materials, action maps, save games:
+One reflection path backs JSON scenes, action maps, pipeline manifests and
+save games:
 
 ```cpp
 struct Weapon { int damage; VLK_SERIALIZABLE_FIELDS(damage) };
@@ -119,8 +150,10 @@ std::string json = vlk::JsonSerializer::toJson(tree);
 
 ### Renderer
 
-Vulkan-first behind an opaque facade (`vlk/Render/Renderer.hpp`); the
-pipeline manifests and builder API land in milestone 6.
+Vulkan behind an opaque facade (`vlk/Render/Renderer.hpp`). The render
+pipeline is data: passes (scene/post) come from a JSON manifest
+(`render_pipeline.json`) or the `RenderPipelineBuilder` API — insert,
+remove, and reorder passes without touching C++.
 
 ## License / dependencies
 
