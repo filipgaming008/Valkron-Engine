@@ -25,8 +25,10 @@ layout(location = 1) out vec3 vViewPos;   // view space
 layout(location = 2) out vec2 vUv;
 layout(location = 3) out vec3 vLightDir;  // view space
 
-// Fixed world-space directional light (normalized in the fragment stage).
-const vec3 worldLightDir = vec3(-0.5, -1.0, -0.35);
+// Fixed world-space directional light: the direction TOWARD the light
+// source (the sun sits up and to the right), normalized in the fragment
+// stage. diffuse = max(dot(N, L), 0) then lights faces facing the light.
+const vec3 worldLightDir = vec3(0.5, 1.0, 0.35);
 
 void main() {
     vec4 world = pc.model * vec4(inPosition, 1.0);
