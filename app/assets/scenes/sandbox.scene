@@ -8,7 +8,7 @@
                 "name": "floor",
                 "position": [0.0, 0.0, 0.0],
                 "shape": 0,
-                "halfExtents": [10.0, 0.5, 10.0],
+                "halfExtents": [10.0, 0.05, 10.0],
                 "mass": 0.0
             },
             {
@@ -19,6 +19,15 @@
                 "shape": 0,
                 "halfExtents": [0.4, 0.4, 0.4],
                 "mass": 1.0
+            },
+            {
+                "type": "CameraNode",
+                "name": "camera",
+                "position": [3.0, 3.0, 6.0],
+                "rotation": [-24.1, 26.5, 0.0],
+                "fovDegrees": 60.0,
+                "nearPlane": 0.1,
+                "farPlane": 100.0
             }
         ]
     }

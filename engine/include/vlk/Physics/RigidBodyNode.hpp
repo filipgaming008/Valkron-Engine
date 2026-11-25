@@ -40,6 +40,10 @@ public:
         s.field("velocity", body.velocity);
     }
 
+    /// The Jolt body handle created in onStart (kInvalidPhysicsBody when
+    /// static/missing world). Exposed for scripts and tooling.
+    PhysicsBodyId bodyId() const { return bodyId_; }
+
 protected:
     void onStart() override;
     void onDestroy() override;

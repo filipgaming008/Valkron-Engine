@@ -289,7 +289,8 @@ std::optional<PhysicsWorld::RayHit> PhysicsWorld::raycast(glm::vec3 from, glm::v
     if (!impl_)
         return std::nullopt;
 
-    const JPH::RRayCast ray(toJph(from), toJph(to));
+    // RRayCast's second argument is the direction AND length of the ray.
+    const JPH::RRayCast ray(toJph(from), toJph(to - from));
     JPH::RayCastResult hit;
     if (!impl_->system->GetNarrowPhaseQuery().CastRay(ray, hit))
         return std::nullopt;

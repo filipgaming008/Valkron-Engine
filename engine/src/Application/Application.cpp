@@ -6,6 +6,8 @@
 #include "vlk/Event/EventBus.hpp"
 #include "vlk/Event/EngineEvents.hpp"
 #include "vlk/Input/InputManager.hpp"
+#include "vlk/Lua/LuaScript.hpp"
+#include "vlk/Lua/ScriptHost.hpp"
 #include "vlk/Node/Node.hpp"
 #include "vlk/Node/NodeTypeRegistry.hpp"
 #include "vlk/Node/Signal.hpp"
@@ -15,6 +17,7 @@
 #include "vlk/Audio/AudioDevice.hpp"
 #include "vlk/Audio/AudioSourceNode.hpp"
 #include "vlk/UI/Widget.hpp"
+#include "vlk/Render/Camera.hpp"
 #include "vlk/Render/Renderer.hpp"
 #include "vlk/Scene/SceneManager.hpp"
 #include "vlk/Window/Window.hpp"
@@ -102,6 +105,7 @@ int Application::run() {
     // Register engine builtin node types for scene manifests.
     registerNodeType<TransformNode>();
     registerNodeType<RigidBodyNode>();
+    registerNodeType<CameraNode>();
     registerNodeType<AudioSourceNode>();
     registerNodeType<WidgetNode>();
     registerNodeType<Panel>();
@@ -109,6 +113,10 @@ int Application::run() {
     registerNodeType<CheckBox>();
     registerNodeType<Slider>();
     registerNodeType<ProgressBar>();
+    registerScriptType<LuaScript>();
+
+    // Scripts reach engine systems through the process-wide host context.
+    ScriptHost::get().configure(systems_->input.get(), rootNode_.get());
 
     systems_->renderer = std::make_unique<Renderer>();
     if (!systems_->renderer->init(*systems_->window)) {
@@ -184,6 +192,7 @@ int Application::run() {
     getBus().clear();
 
     SceneManager::get().shutdown();
+    ScriptHost::get().clear();
     rootNode_.reset();
     systems_->physics->shutdown();
     systems_->renderer->shutdown();

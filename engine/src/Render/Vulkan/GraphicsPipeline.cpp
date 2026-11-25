@@ -151,8 +151,10 @@ void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
 
     VLK_VK_CHECK(vkCreatePipelineLayout(device, &layoutInfo, nullptr, &layout));
 
-    // Depth state: only the mesh pipeline tests/writes depth; disabled
-    // pipelines leave pDepthStencilState null.
+    // Depth state: every pipeline needs a valid depth/stencil state because
+    // all render passes carry a depth attachment (VUID
+    // VkGraphicsPipelineCreateInfo-renderPass-09028); only the mesh pipeline
+    // actually tests/writes depth.
     VkPipelineDepthStencilStateCreateInfo depthStencil{};
     depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     depthStencil.depthTestEnable = depthTestAndWrite ? VK_TRUE : VK_FALSE;
@@ -171,7 +173,7 @@ void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
     pipelineInfo.pViewportState = &viewportState;
     pipelineInfo.pRasterizationState = &rasterizer;
     pipelineInfo.pMultisampleState = &multisampling;
-    pipelineInfo.pDepthStencilState = depthTestAndWrite ? &depthStencil : nullptr;
+    pipelineInfo.pDepthStencilState = &depthStencil;
     pipelineInfo.pColorBlendState = &colorBlend;
     pipelineInfo.pDynamicState = &dynamicState;
     pipelineInfo.layout = layout;

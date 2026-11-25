@@ -382,6 +382,31 @@ void setViewportAndScissor(VkCommandBuffer commandBuffer, VkExtent2D extent) {
 }
 
 // -- Pipeline validation ------------------------------------------------------
+/// Creates a VMA buffer, returning the allocation (and the persistently
+/// mapped pointer when `outMapped` is non-null and the MAPPED flag is set).
+VkBuffer createVmaBuffer(VmaAllocator allocator, VkDeviceSize size, VkBufferUsageFlags usage,
+                         VmaAllocationCreateFlags allocationFlags, VmaMemoryUsage memoryUsage,
+                         VmaAllocation& outAllocation, void** outMapped) {
+    VkBufferCreateInfo bufferInfo{};
+    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferInfo.size = size;
+    bufferInfo.usage = usage;
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo allocationInfo{};
+    allocationInfo.flags = allocationFlags;
+    allocationInfo.usage = memoryUsage;
+
+    VmaAllocationInfo allocationResult{};
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vmaCreateBuffer(allocator, &bufferInfo, &allocationInfo, &buffer,
+                                 &outAllocation, &allocationResult));
+    if (outMapped != nullptr)
+        *outMapped = allocationResult.pMappedData;
+    return buffer;
+}
+
+// -- Pipeline validation ------------------------------------------------------
 
 /// Strict structural validation for pipelines handed to applyPipeline(): the
 /// renderer assumes these rules hold while recording frames. Violations keep
@@ -744,6 +769,92 @@ void Renderer::Impl::createPipelineRuntime() {
             // Scene pass: the application geometry pipeline (push constants),
             // same shape as the milestone-2 demo pipeline.
             runtime.geometryPipeline.init(context, targetRenderPass, vertexPath, fragmentPath);
+
+            // Mesh pipeline: vertex input matching render::Vertex, camera UBO
+            // at set 0, 80-byte vertex-stage push constants, depth test/write
+            // on. One camera descriptor set per frame in flight.
+            VkDescriptorSetLayoutBinding cameraBinding{};
+            cameraBinding.binding = 0;
+            cameraBinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            cameraBinding.descriptorCount = 1;
+            cameraBinding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+
+            VkDescriptorSetLayoutCreateInfo setLayoutInfo{};
+            setLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            setLayoutInfo.bindingCount = 1;
+            setLayoutInfo.pBindings = &cameraBinding;
+            VLK_VK_CHECK(vkCreateDescriptorSetLayout(device, &setLayoutInfo, nullptr,
+                                                     &runtime.meshSetLayout));
+
+            VkDescriptorPoolSize poolSize{};
+            poolSize.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+            poolSize.descriptorCount = render::MAX_FRAMES_IN_FLIGHT;
+
+            VkDescriptorPoolCreateInfo poolInfo{};
+            poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            poolInfo.maxSets = render::MAX_FRAMES_IN_FLIGHT;
+            poolInfo.poolSizeCount = 1;
+            poolInfo.pPoolSizes = &poolSize;
+            VLK_VK_CHECK(vkCreateDescriptorPool(device, &poolInfo, nullptr,
+                                                &runtime.meshDescriptorPool));
+
+            for (uint32_t frame = 0; frame < render::MAX_FRAMES_IN_FLIGHT; ++frame) {
+                VkDescriptorSetAllocateInfo allocateInfo{};
+                allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                allocateInfo.descriptorPool = runtime.meshDescriptorPool;
+                allocateInfo.descriptorSetCount = 1;
+                allocateInfo.pSetLayouts = &runtime.meshSetLayout;
+                VLK_VK_CHECK(vkAllocateDescriptorSets(device, &allocateInfo,
+                                                      &runtime.meshCameraSets[frame]));
+
+                VkDescriptorBufferInfo bufferInfo{};
+                bufferInfo.buffer = cameraUboBuffer;
+                bufferInfo.offset = static_cast<VkDeviceSize>(frame) * sizeof(Impl::CameraUbo);
+                bufferInfo.range = sizeof(Impl::CameraUbo);
+
+                VkWriteDescriptorSet write{};
+                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                write.dstSet = runtime.meshCameraSets[frame];
+                write.dstBinding = 0;
+                write.descriptorCount = 1;
+                write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                write.pBufferInfo = &bufferInfo;
+                vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+            }
+
+            VkVertexInputBindingDescription vertexBinding{};
+            vertexBinding.binding = 0;
+            vertexBinding.stride = sizeof(Vertex);
+            vertexBinding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+            std::array<VkVertexInputAttributeDescription, 3> vertexAttributes{};
+            vertexAttributes[0].location = 0; // position
+            vertexAttributes[0].binding = 0;
+            vertexAttributes[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+            vertexAttributes[0].offset = 0;
+            vertexAttributes[1].location = 1; // normal
+            vertexAttributes[1].binding = 0;
+            vertexAttributes[1].format = VK_FORMAT_R32G32B32_SFLOAT;
+            vertexAttributes[1].offset = sizeof(glm::vec3);
+            vertexAttributes[2].location = 2; // uv
+            vertexAttributes[2].binding = 0;
+            vertexAttributes[2].format = VK_FORMAT_R32G32_SFLOAT;
+            vertexAttributes[2].offset = 2 * sizeof(glm::vec3);
+
+            VkPipelineVertexInputStateCreateInfo vertexInput{};
+            vertexInput.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+            vertexInput.vertexBindingDescriptionCount = 1;
+            vertexInput.pVertexBindingDescriptions = &vertexBinding;
+            vertexInput.vertexAttributeDescriptionCount =
+                static_cast<uint32_t>(vertexAttributes.size());
+            vertexInput.pVertexAttributeDescriptions = vertexAttributes.data();
+
+            const std::filesystem::path meshVertexPath = fs::Paths::assetPath("shaders/mesh.vert.spv");
+            const std::filesystem::path meshFragmentPath =
+                fs::Paths::assetPath("shaders/mesh.frag.spv");
+            runtime.meshPipeline.init(context, targetRenderPass, meshVertexPath, meshFragmentPath,
+                                      sizeof(MeshPushConstants), {runtime.meshSetLayout},
+                                      &vertexInput, /*depthTestAndWrite=*/true);
         }
     }
 }
@@ -754,7 +865,7 @@ void Renderer::Impl::createPipelineRuntime() {
 void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height) {
     VLK_VK_CHECK(vkDeviceWaitIdle(context.device));
 
-    destroyFramebuffers(context.device, framebuffers);
+    destroySwapchainFramebuffers();
 
     const VkFormat previousFormat = swapchain.format;
     swapchain.recreate(context, width, height);
@@ -764,7 +875,7 @@ void Renderer::Impl::recreateSwapchain(uint32_t width, uint32_t height) {
     if (swapchain.format != previousFormat) {
         // Render pass compatibility depends on the color format.
         vkDestroyRenderPass(context.device, renderPass, nullptr);
-        renderPass = createSwapchainRenderPass(context.device, swapchain.format);
+        renderPass = createSwapchainRenderPass(context.device, swapchain.format, kDepthFormat);
     }
 
     // Everything hanging off the old swapchain size/views is rebuilt: the
@@ -808,14 +919,26 @@ bool Renderer::init(Window& window) {
     impl->lastFramebufferWidth = width;
     impl->lastFramebufferHeight = height;
 
-    // Render pass follows the swapchain's color format.
-    impl->renderPass = createSwapchainRenderPass(impl->context.device, impl->swapchain.format);
+    // Render pass follows the swapchain's color format (+ depth attachment).
+    impl->renderPass = createSwapchainRenderPass(impl->context.device, impl->swapchain.format,
+                                                 kDepthFormat);
 
     // Per-frame command buffers + synchronization.
     impl->frames.init(impl->context);
 
     impl->createPresentDone();
     impl->createFramebuffers();
+
+    // Mesh pipeline support: persistently mapped camera UBO plus a command
+    // pool for one-off staging uploads.
+    impl->createCameraUbo();
+    {
+        VkCommandPoolCreateInfo uploadPoolInfo{};
+        uploadPoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        uploadPoolInfo.queueFamilyIndex = impl->context.graphicsFamily;
+        VLK_VK_CHECK(vkCreateCommandPool(impl->context.device, &uploadPoolInfo, nullptr,
+                                         &impl->uploadPool));
+    }
 
     // Milestone-6: render pipeline. Default = a single scene pass straight
     // into the swapchain (the milestone-2 behavior); a manifest next to the
@@ -858,12 +981,19 @@ void Renderer::shutdown() {
     if (impl.context.device != VK_NULL_HANDLE)
         VLK_VK_CHECK(vkDeviceWaitIdle(impl.context.device));
 
-    // Reverse creation order: pass runtimes (pipelines, descriptor pools,
-    // offscreen targets), swapchain framebuffers, present semaphores, the
-    // present render pass, frame resources, swapchain, then the context
-    // (allocator, surface, messenger, device, instance).
+    // Reverse creation order: meshes + camera UBO + upload pool, pass
+    // runtimes (pipelines, descriptor pools, offscreen targets), swapchain
+    // framebuffers + depth images, present semaphores, the present render
+    // pass, frame resources, swapchain, then the context (allocator, surface,
+    // messenger, device, instance).
+    impl.destroyAllMeshes();
+    impl.destroyCameraUbo();
+    if (impl.uploadPool != VK_NULL_HANDLE) {
+        vkDestroyCommandPool(impl.context.device, impl.uploadPool, nullptr);
+        impl.uploadPool = VK_NULL_HANDLE;
+    }
     impl.destroyPipelineRuntime();
-    destroyFramebuffers(impl.context.device, impl.framebuffers);
+    impl.destroySwapchainFramebuffers();
     impl.destroyPresentDone();
     if (impl.renderPass != VK_NULL_HANDLE) {
         vkDestroyRenderPass(impl.context.device, impl.renderPass, nullptr);
@@ -955,12 +1085,15 @@ CommandBuffer* Renderer::beginFrame() {
     const RenderPassDesc& firstPass = passes.front();
     const Impl::PassRuntime& firstRuntime = impl.passRuntimes.front();
 
-    VkClearValue clearValue{};
+    // Two attachments: color (the pass's clear color) and depth (cleared to 1
+    // = far plane for the LessOrEqual compare op).
+    std::array<VkClearValue, 2> clearValues{};
     const ClearColor& clear = impl.pipelineIsDefault ? impl.clearColor : firstPass.clearColor;
-    clearValue.color.float32[0] = clear.r;
-    clearValue.color.float32[1] = clear.g;
-    clearValue.color.float32[2] = clear.b;
-    clearValue.color.float32[3] = clear.a;
+    clearValues[0].color.float32[0] = clear.r;
+    clearValues[0].color.float32[1] = clear.g;
+    clearValues[0].color.float32[2] = clear.b;
+    clearValues[0].color.float32[3] = clear.a;
+    clearValues[1].depthStencil = {1.0f, 0u};
 
     VkExtent2D extent{};
     VkRenderPassBeginInfo renderPassBegin{};
@@ -978,13 +1111,17 @@ CommandBuffer* Renderer::beginFrame() {
     }
     renderPassBegin.renderArea.offset = VkOffset2D{0, 0};
     renderPassBegin.renderArea.extent = extent;
-    renderPassBegin.clearValueCount = 1;
-    renderPassBegin.pClearValues = &clearValue;
+    renderPassBegin.clearValueCount = static_cast<uint32_t>(clearValues.size());
+    renderPassBegin.pClearValues = clearValues.data();
     vkCmdBeginRenderPass(commandBuffer, &renderPassBegin, VK_SUBPASS_CONTENTS_INLINE);
 
     // Dynamic state for this pass's render target size.
     setViewportAndScissor(commandBuffer, extent);
     impl.activeExtent = extent;
+
+    // Feed the mesh pipeline's camera UBO for this frame in flight (aspect
+    // from the open scene pass's target extent).
+    impl.updateCameraUbo(extent);
 
     impl.currentImageIndex = imageIndex;
     impl.activeCommandBuffer = CommandBuffer(commandBuffer);
@@ -1031,17 +1168,19 @@ void Renderer::endFrame() {
 
         // Post passes fully cover their target; clear black as a safe
         // backdrop. Scene passes clear with their descriptor's color (or the
-        // global one while the default pipeline is active).
-        VkClearValue clearValue{};
+        // global one while the default pipeline is active). Both clear depth
+        // alongside the color attachment.
+        std::array<VkClearValue, 2> clearValues{};
         const ClearColor& clear = desc.kind == kPostPassKind
                                       ? ClearColor{0.0f, 0.0f, 0.0f, 1.0f}
                                       : (impl.pipelineIsDefault ? impl.clearColor : desc.clearColor);
-        clearValue.color.float32[0] = clear.r;
-        clearValue.color.float32[1] = clear.g;
-        clearValue.color.float32[2] = clear.b;
-        clearValue.color.float32[3] = clear.a;
-        renderPassBegin.clearValueCount = 1;
-        renderPassBegin.pClearValues = &clearValue;
+        clearValues[0].color.float32[0] = clear.r;
+        clearValues[0].color.float32[1] = clear.g;
+        clearValues[0].color.float32[2] = clear.b;
+        clearValues[0].color.float32[3] = clear.a;
+        clearValues[1].depthStencil = {1.0f, 0u};
+        renderPassBegin.clearValueCount = static_cast<uint32_t>(clearValues.size());
+        renderPassBegin.pClearValues = clearValues.data();
 
         vkCmdBeginRenderPass(commandBuffer, &renderPassBegin, VK_SUBPASS_CONTENTS_INLINE);
         setViewportAndScissor(commandBuffer, extent);
@@ -1147,6 +1286,179 @@ void Renderer::drawDemoTriangle(CommandBuffer* cmd, const float positions[3][4],
     vkCmdPushConstants(commandBuffer, runtime.geometryPipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
                        sizeof(render::DemoPushConstants), &pushConstants);
     vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+}
+
+void Renderer::setCamera(const CameraNode* camera) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::setCamera called before init; ignoring");
+        return;
+    }
+    impl_->camera = camera;
+}
+
+void Renderer::drawMesh(CommandBuffer* cmd, const GpuMesh& mesh, const glm::mat4& model,
+                        const glm::vec4& tintColor) {
+    VLK_VERIFY(impl_ != nullptr, "Renderer::drawMesh called before init");
+    VLK_VERIFY(cmd != nullptr && cmd->native() != nullptr,
+               "Renderer::drawMesh called with no active command buffer");
+
+    if (!mesh.valid()) {
+        VLK_LOG_WARN("Renderer::drawMesh called with an invalid mesh; ignoring");
+        return;
+    }
+
+    Impl& impl = *impl_;
+    if (impl.passRuntimes.empty())
+        return;
+    const Impl::PassRuntime& runtime = impl.passRuntimes.front();
+    if (runtime.meshPipeline.handle == VK_NULL_HANDLE)
+        return;
+
+    const auto found = impl.meshes.find(mesh.id_);
+    if (found == impl.meshes.end()) {
+        VLK_LOG_WARN("Renderer::drawMesh: mesh {} is not registered (already destroyed?); ignoring",
+                     mesh.id_);
+        return;
+    }
+    const Impl::MeshBuffers& buffers = found->second;
+
+    VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmd->native());
+
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, runtime.meshPipeline.handle);
+
+    // Camera UBO slice for this frame in flight.
+    const VkDescriptorSet cameraSet = runtime.meshCameraSets[impl.frameIndex];
+    if (cameraSet != VK_NULL_HANDLE) {
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                runtime.meshPipeline.layout, 0, 1, &cameraSet, 0, nullptr);
+    }
+
+    const Impl::MeshPushConstants pushConstants{model, tintColor};
+    vkCmdPushConstants(commandBuffer, runtime.meshPipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                       sizeof(Impl::MeshPushConstants), &pushConstants);
+
+    VkDeviceSize vertexOffset = 0;
+    vkCmdBindVertexBuffers(commandBuffer, 0, 1, &buffers.vertexBuffer, &vertexOffset);
+    vkCmdBindIndexBuffer(commandBuffer, buffers.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(commandBuffer, buffers.indexCount, 1, 0, 0, 0);
+}
+
+uint32_t Renderer::createMesh(const MeshData& data) {
+    VLK_VERIFY(impl_ != nullptr, "Renderer::createMesh called before init");
+    VLK_VERIFY(!data.vertices.empty(), "MeshData carries no vertices");
+    VLK_VERIFY(!data.indices.empty(), "MeshData carries no indices");
+
+    Impl& impl = *impl_;
+    const render::Context& context = impl.context;
+    const VkDevice device = context.device;
+    VmaAllocator allocator = context.allocator;
+
+    const VkDeviceSize vertexSize = static_cast<VkDeviceSize>(sizeof(Vertex)) * data.vertices.size();
+    const VkDeviceSize indexSize = static_cast<VkDeviceSize>(sizeof(uint32_t)) * data.indices.size();
+
+    // 1. Staging copies (host-visible, persistently mapped) + device-local
+    //    targets created once and drawn from for the mesh's lifetime.
+    void* stagingVertexMapped = nullptr;
+    void* stagingIndexMapped = nullptr;
+    VmaAllocation stagingVertexAllocation = VK_NULL_HANDLE;
+    VmaAllocation stagingIndexAllocation = VK_NULL_HANDLE;
+    VkBuffer stagingVertex = createVmaBuffer(
+        allocator, vertexSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+            VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        VMA_MEMORY_USAGE_AUTO, stagingVertexAllocation, &stagingVertexMapped);
+    VkBuffer stagingIndex = createVmaBuffer(
+        allocator, indexSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+            VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        VMA_MEMORY_USAGE_AUTO, stagingIndexAllocation, &stagingIndexMapped);
+
+    VmaAllocation vertexAllocation = VK_NULL_HANDLE;
+    VmaAllocation indexAllocation = VK_NULL_HANDLE;
+    VkBuffer vertexBuffer = createVmaBuffer(
+        allocator, vertexSize,
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, vertexAllocation, nullptr);
+    VkBuffer indexBuffer = createVmaBuffer(
+        allocator, indexSize,
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, indexAllocation, nullptr);
+
+    std::memcpy(stagingVertexMapped, data.vertices.data(), static_cast<size_t>(vertexSize));
+    std::memcpy(stagingIndexMapped, data.indices.data(), static_cast<size_t>(indexSize));
+    VLK_VK_CHECK(vmaFlushAllocation(allocator, stagingVertexAllocation, 0, vertexSize));
+    VLK_VK_CHECK(vmaFlushAllocation(allocator, stagingIndexAllocation, 0, indexSize));
+
+    // 2. One-off copy submission on the graphics queue, fenced wait.
+    VkCommandBufferAllocateInfo allocateInfo{};
+    allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocateInfo.commandPool = impl.uploadPool;
+    allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocateInfo.commandBufferCount = 1;
+    VkCommandBuffer uploadCommandBuffer = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vkAllocateCommandBuffers(device, &allocateInfo, &uploadCommandBuffer));
+
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VLK_VK_CHECK(vkBeginCommandBuffer(uploadCommandBuffer, &beginInfo));
+
+    VkBufferCopy vertexCopy{0, 0, vertexSize};
+    vkCmdCopyBuffer(uploadCommandBuffer, stagingVertex, vertexBuffer, 1, &vertexCopy);
+    VkBufferCopy indexCopy{0, 0, indexSize};
+    vkCmdCopyBuffer(uploadCommandBuffer, stagingIndex, indexBuffer, 1, &indexCopy);
+
+    VLK_VK_CHECK(vkEndCommandBuffer(uploadCommandBuffer));
+
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence uploadFence = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vkCreateFence(device, &fenceInfo, nullptr, &uploadFence));
+
+    VkSubmitInfo submitInfo{};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &uploadCommandBuffer;
+    VLK_VK_CHECK(vkQueueSubmit(context.graphicsQueue, 1, &submitInfo, uploadFence));
+    VLK_VK_CHECK(vkWaitForFences(device, 1, &uploadFence, VK_TRUE, UINT64_MAX));
+
+    // 3. Cleanup: staging buffers and the one-off submission go away.
+    vkDestroyFence(device, uploadFence, nullptr);
+    vkFreeCommandBuffers(device, impl.uploadPool, 1, &uploadCommandBuffer);
+    vmaDestroyBuffer(allocator, stagingVertex, stagingVertexAllocation);
+    vmaDestroyBuffer(allocator, stagingIndex, stagingIndexAllocation);
+
+    const uint32_t meshId = impl.nextMeshId++;
+    Impl::MeshBuffers& meshBuffers = impl.meshes[meshId];
+    meshBuffers.vertexBuffer = vertexBuffer;
+    meshBuffers.vertexAllocation = vertexAllocation;
+    meshBuffers.indexBuffer = indexBuffer;
+    meshBuffers.indexAllocation = indexAllocation;
+    meshBuffers.indexCount = static_cast<uint32_t>(data.indices.size());
+
+    VLK_LOG_INFO("Mesh uploaded ({} vertices, {} indices)", data.vertices.size(),
+                 data.indices.size());
+    return meshId;
+}
+
+void Renderer::destroyMesh(uint32_t meshId) {
+    if (impl_ == nullptr || meshId == 0)
+        return;
+
+    Impl& impl = *impl_;
+    const auto found = impl.meshes.find(meshId);
+    if (found == impl.meshes.end())
+        return;
+
+    // The buffers may still be referenced by the last submitted frame; go
+    // through the device idle before freeing (meshes are destroyed rarely).
+    if (impl.context.device != VK_NULL_HANDLE)
+        VLK_VK_CHECK(vkDeviceWaitIdle(impl.context.device));
+
+    vmaDestroyBuffer(impl.context.allocator, found->second.vertexBuffer,
+                     found->second.vertexAllocation);
+    vmaDestroyBuffer(impl.context.allocator, found->second.indexBuffer,
+                     found->second.indexAllocation);
+    impl.meshes.erase(found);
 }
 
 bool Renderer::applyPipeline(const RenderPipeline& pipeline) {
