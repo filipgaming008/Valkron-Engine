@@ -1,8 +1,13 @@
 #pragma once
 
 #include "vlk/Core/Defines.hpp"
+#include "vlk/Render/Mesh.hpp"
 
 #include <glm/glm.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
 
 namespace vlk {
 
@@ -12,6 +17,9 @@ class Serializer;
 class CameraNode;
 class GpuMesh;
 struct MeshData;
+class Texture;
+class Material;
+struct MaterialData;
 
 /// Minimal wrapper around a Vulkan command buffer handed out by
 /// Renderer::beginFrame(). The public API stays Vulkan-free; internal renderer
@@ -83,12 +91,27 @@ public:
     /// (a warning is logged once). The pointer must stay valid.
     void setCamera(const CameraNode* camera);
 
-    /// Renders one indexed mesh with a per-object model matrix + tint (the
-    /// mesh pipeline: vertex buffers, camera UBO at set 0, push constants).
+    /// Renders one indexed mesh with a per-object model matrix. Legacy
+    /// overload: the tint maps onto the internal default material (1x1 white
+    /// texture + a per-call params slice), keeping the pre-A3 tint-based
+    /// call sites working. Must be called between beginFrame() and
+    /// endFrame(); geometry is recorded into the open (first) scene pass.
+    void drawMesh(CommandBuffer* cmd, const GpuMesh& mesh, const glm::mat4& model,
+                  const glm::vec4& tintColor);
+
+    /// Renders one indexed mesh with a per-object model matrix, sampling the
+    /// material's albedo texture + tint + shininess (descriptor set 1, bound
+    /// per object; set 0 stays the per-frame camera UBO).
     /// Must be called between beginFrame() and endFrame(); geometry is
     /// recorded into the open (first) scene pass.
     void drawMesh(CommandBuffer* cmd, const GpuMesh& mesh, const glm::mat4& model,
-                  const glm::vec4& tintColor);
+                  const Material& material);
+
+    /// Loads a mesh asset (glTF/.glb, OBJ, STL, PLY) and uploads it, caching
+    /// by path: repeated calls return the same GPU mesh. Returns an invalid
+    /// mesh on failure (logged). Used by MeshNode — the renderer owns cached
+    /// meshes and frees them at shutdown, so callers never destroy them.
+    GpuMesh createOrGetMeshFromAsset(std::string_view assetPath);
 
     /// Milestone-6: replaces the render pipeline (offscreen targets, post
     /// passes, ...). Validates the pipeline first; on error the current
@@ -103,11 +126,24 @@ private:
     struct Impl;
     Impl* impl_ = nullptr;
 
-    // GpuMesh uses these to manage its GPU-side buffers (id-keyed storage
-    // inside the renderer; the public API stays Vulkan-free).
+    // GpuMesh/Texture/Material use these to manage their GPU-side resources
+    // (id-keyed storage inside the renderer; the public API stays
+    // Vulkan-free).
     friend class GpuMesh;
+    friend class Texture;
+    friend class Material;
     uint32_t createMesh(const MeshData& data);
     void destroyMesh(uint32_t meshId);
+
+    // Textures: RGBA8 sRGB images + views + linear wrap samplers.
+    uint32_t createTextureFromAsset(std::string_view assetPath);
+    uint32_t createTextureFromMemory(const uint8_t* data, size_t size);
+    uint32_t createTextureFromPixels(uint32_t width, uint32_t height, const uint8_t* rgba);
+    void destroyTexture(uint32_t textureId);
+
+    // Materials: descriptor set (albedo sampler + params UBO) + params UBO.
+    uint32_t createMaterial(const MaterialData& data);
+    void destroyMaterial(uint32_t materialId);
 };
 
 } // namespace vlk

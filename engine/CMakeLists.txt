@@ -59,9 +59,9 @@ add_subdirectory(vendor/glm)
 add_library(vlk_stb INTERFACE)
 target_include_directories(vlk_stb SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/stb")
 
-# cgltf (glTF loader; implementation compiled in engine sources)
-add_library(vlk_cgltf INTERFACE)
-target_include_directories(vlk_cgltf SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/cgltf")
+# cgltf (glTF loader; implementation compiled here)
+add_library(vlk_cgltf STATIC src/ThirdParty/cgltf_impl.cpp)
+target_include_directories(vlk_cgltf SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/vendor/cgltf")
 
 # nlohmann/json (single header)
 add_library(vlk_json INTERFACE)

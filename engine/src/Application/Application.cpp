@@ -18,6 +18,7 @@
 #include "vlk/Audio/AudioSourceNode.hpp"
 #include "vlk/UI/Widget.hpp"
 #include "vlk/Render/Camera.hpp"
+#include "vlk/Render/MeshNode.hpp"
 #include "vlk/Render/Renderer.hpp"
 #include "vlk/Scene/SceneManager.hpp"
 #include "vlk/Window/Window.hpp"
@@ -107,6 +108,7 @@ int Application::run() {
     registerNodeType<RigidBodyNode>();
     registerNodeType<CameraNode>();
     registerNodeType<AudioSourceNode>();
+    registerNodeType<MeshNode>();
     registerNodeType<WidgetNode>();
     registerNodeType<Panel>();
     registerNodeType<Button>();
@@ -177,6 +179,7 @@ int Application::run() {
         // Render (skip frames while the swapchain is recreating).
         if (CommandBuffer* cmd = systems_->renderer->beginFrame()) {
             onRender(cmd);
+            MeshNode::renderTree(*systems_->renderer, cmd, *rootNode_);
             systems_->renderer->endFrame();
         }
 

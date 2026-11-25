@@ -1,9 +1,11 @@
 #version 450
 
 // Mesh vertex shader: static meshes (position/normal/uv) drawn with a
-// per-object model matrix + tint (push constants) and the scene camera's
-// view/projection from the UBO at set 0. Lighting runs in view space in the
-// fragment stage, so the needed vectors are transformed here.
+// per-object model matrix push constant and the scene camera's view/projection
+// from the UBO at set 0. Material state (albedo texture, tint, shininess)
+// lives in the descriptor set at set 1, bound per object by drawMesh — the
+// fragment stage consumes it there. Lighting runs in view space, so the
+// needed vectors are transformed here.
 
 layout(set = 0, binding = 0) uniform CameraUbo {
     mat4 view;
@@ -12,7 +14,6 @@ layout(set = 0, binding = 0) uniform CameraUbo {
 
 layout(push_constant) uniform Push {
     mat4 model;
-    vec4 tint;
 } pc;
 
 layout(location = 0) in vec3 inPosition;
@@ -22,8 +23,7 @@ layout(location = 2) in vec2 inUv;
 layout(location = 0) out vec3 vNormal;    // view space
 layout(location = 1) out vec3 vViewPos;   // view space
 layout(location = 2) out vec2 vUv;
-layout(location = 3) out vec4 vTint;
-layout(location = 4) out vec3 vLightDir;  // view space
+layout(location = 3) out vec3 vLightDir;  // view space
 
 // Fixed world-space directional light (normalized in the fragment stage).
 const vec3 worldLightDir = vec3(-0.5, -1.0, -0.35);
@@ -36,6 +36,5 @@ void main() {
     vNormal = mat3(camera.view) * (mat3(pc.model) * inNormal);
     vLightDir = mat3(camera.view) * worldLightDir;
     vUv = inUv;
-    vTint = pc.tint;
     gl_Position = camera.proj * camera.view * world;
 }

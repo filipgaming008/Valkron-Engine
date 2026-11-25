@@ -7,13 +7,21 @@
 #include "Vulkan/OffscreenTarget.hpp"
 #include "Vulkan/Swapchain.hpp"
 #include "vlk/Render/Camera.hpp"
+#include "vlk/Render/Material.hpp"
 #include "vlk/Render/Mesh.hpp"
+#include "vlk/Render/MeshLoader.hpp"
 #include "vlk/Render/RenderPipeline.hpp"
 
 #include "vlk/Core/FileSystem.hpp"
 #include "vlk/Core/Log.hpp"
 #include "vlk/Serialize/Serialize.hpp"
 #include "vlk/Window/Window.hpp"
+
+// Single TU defining the stb_image implementation for the whole engine: all
+// texture decode paths (file, memory) go through Renderer.cpp so other TUs
+// must not define STB_IMAGE_IMPLEMENTATION.
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
 
 #include <algorithm>
 #include <array>
@@ -109,10 +117,20 @@ struct Renderer::Impl {
         glm::mat4 proj;
     };
 
-    /// Push-constant block for the mesh pipeline ({mat4 model; vec4 tint;}).
+    /// Push-constant block for the mesh pipeline ({mat4 model;}). The tint
+    /// and shininess moved into the material descriptor (set 1) in milestone
+    /// A3; the model matrix stays a push constant.
     struct MeshPushConstants {
         glm::mat4 model;
+    };
+
+    /// Material params block for the mesh pipeline's set 1 binding 1
+    /// (std140: vec4 tint, float shininess). Bound as a
+    /// UNIFORM_BUFFER_DYNAMIC descriptor so the legacy tint-based drawMesh
+    /// overload can write a fresh slice per draw call.
+    struct MaterialParams {
         glm::vec4 tint;
+        float shininess;
     };
 
     struct PassRuntime {
@@ -156,8 +174,59 @@ struct Renderer::Impl {
     std::unordered_map<uint32_t, MeshBuffers> meshes;
     uint32_t nextMeshId = 1;
 
-    /// Command pool for one-off staging uploads (mesh creation).
+    /// Command pool for one-off staging uploads (mesh + texture creation).
     VkCommandPool uploadPool = VK_NULL_HANDLE;
+
+    // Milestone A3: textures + materials. GPU state is keyed by the public
+    // handle ids; Texture/Material are thin wrappers around create*/destroy*.
+    struct TextureResources {
+        VkImage image = VK_NULL_HANDLE;
+        VmaAllocation allocation = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkSampler sampler = VK_NULL_HANDLE;
+    };
+    struct MaterialGpu {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkBuffer paramsBuffer = VK_NULL_HANDLE;
+        VmaAllocation paramsAllocation = VK_NULL_HANDLE;
+    };
+
+    std::unordered_map<uint32_t, TextureResources> textures;
+    uint32_t nextTextureId = 1;
+    /// Renderer-owned 1x1 opaque white fallback texture (bound when a
+    /// material has no albedo texture). Created at init with the first id.
+    uint32_t defaultWhiteTextureId = 0;
+    std::unordered_map<std::string, uint32_t> texturePathCache;
+
+    std::unordered_map<uint32_t, MaterialGpu> materials;
+    uint32_t nextMaterialId = 1;
+    /// Material descriptor infra, shared by every scene pass's mesh pipeline
+    /// (created once at init; survives pipeline rebuilds).
+    VkDescriptorSetLayout materialSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool materialDescriptorPool = VK_NULL_HANDLE;
+    /// Set for the legacy tint overload: white texture + a per-call params
+    /// slice from the ring buffer below (UNIFORM_BUFFER_DYNAMIC binding).
+    VkDescriptorSet defaultMaterialSet = VK_NULL_HANDLE;
+    /// Persistently mapped params ring: kMaterialRingSlices aligned slices
+    /// consumed round-robin by the legacy tint overload. A slice is only
+    /// referenced by the command buffer that recorded it; with the usual
+    /// draw counts far below the ring size per in-flight window, reuse
+    /// cannot clobber a slice still being read (only 2 frames in flight).
+    static constexpr uint32_t kMaterialRingSlices = 256;
+    VkDeviceSize materialRingStride = 0;
+    uint32_t materialUboAlignment = 256; // vk limits.minUniformBufferOffsetAlignment
+    VkBuffer materialRingBuffer = VK_NULL_HANDLE;
+    VmaAllocation materialRingAllocation = VK_NULL_HANDLE;
+    void* materialRingMapped = nullptr;
+    uint32_t materialRingCursor = 0;
+
+    /// MeshNode asset cache: path -> uploaded mesh (renderer-owned; freed
+    /// with all other meshes at shutdown).
+    struct CachedMeshAsset {
+        uint32_t id = 0;
+        uint32_t indexCount = 0;
+    };
+    std::unordered_map<std::string, CachedMeshAsset> meshPathCache;
 
     ClearColor clearColor;
     CommandBuffer activeCommandBuffer;
@@ -186,9 +255,26 @@ struct Renderer::Impl {
     void updateCameraUbo(VkExtent2D extent);
     void destroyAllMeshes();
 
+    void createMaterialRuntime();
+    void destroyMaterialRuntime();
+    uint32_t createTexture(uint32_t width, uint32_t height, const uint8_t* rgba);
+    uint32_t loadTextureAsset(std::string_view path);      // stb_image decode, 0 on failure
+    uint32_t loadTextureMemory(const uint8_t* data, size_t size);
+    void destroyAllTextures();
+    uint32_t resolveTextureForMaterial(const std::string& texturePath);
+    uint32_t writeTintSlice(const glm::vec4& tint);
+
     int32_t indexOfTarget(std::string_view name) const;
     void destroyPipelineRuntime();
     void createPipelineRuntime();
+
+    /// Shared tail of both drawMesh overloads: binds the mesh pipeline, the
+    /// camera set (0) + the material set (1, with its dynamic params
+    /// offset), pushes the model matrix and draws the indexed geometry.
+    static void recordMeshDraw(VkCommandBuffer commandBuffer, const PassRuntime& runtime,
+                               VkDescriptorSet cameraSet, VkDescriptorSet materialSet,
+                               uint32_t paramsOffset, const glm::mat4& model,
+                               const MeshBuffers& buffers);
 };
 
 namespace {
@@ -379,6 +465,15 @@ void setViewportAndScissor(VkCommandBuffer commandBuffer, VkExtent2D extent) {
     scissor.extent = extent;
     vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
     vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+}
+
+/// Accepts absolute paths and cwd-relative paths as-is; anything else
+/// resolves against the asset base.
+std::filesystem::path resolveTexturePath(std::string_view path) {
+    const std::filesystem::path candidate(path);
+    if (candidate.is_absolute() || fs::fileExists(fs::normalized(path)))
+        return candidate;
+    return fs::Paths::assetPath(path);
 }
 
 // -- Pipeline validation ------------------------------------------------------
@@ -591,6 +686,396 @@ void Renderer::Impl::updateCameraUbo(VkExtent2D extent) {
     vmaFlushAllocation(context.allocator, cameraUboAllocation, offset, sizeof(CameraUbo));
 }
 
+// -- Textures & materials -------------------------------------------------------
+
+/// Uploads RGBA8 pixels as an R8G8B8A8_SRGB device-local image (staging copy
+/// -> one-off fenced submission, same pattern as mesh uploads), plus a view
+/// and a linear wrap sampler. Single mip level (no mip chain yet).
+uint32_t Renderer::Impl::createTexture(uint32_t width, uint32_t height, const uint8_t* rgba) {
+    VLK_VERIFY(width > 0 && height > 0, "Texture size must be non-empty");
+    VLK_VERIFY(rgba != nullptr, "Texture pixels must not be null");
+
+    const render::Context& renderContext = context;
+    const VkDeviceSize byteCount =
+        static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * 4;
+
+    // 1. Staging copy (host-visible, persistently mapped).
+    void* stagingMapped = nullptr;
+    VmaAllocation stagingAllocation = VK_NULL_HANDLE;
+    VkBuffer stagingBuffer = createVmaBuffer(
+        renderContext.allocator, byteCount, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+            VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        VMA_MEMORY_USAGE_AUTO, stagingAllocation, &stagingMapped);
+    std::memcpy(stagingMapped, rgba, static_cast<size_t>(byteCount));
+    VLK_VK_CHECK(vmaFlushAllocation(renderContext.allocator, stagingAllocation, 0, byteCount));
+
+    // 2. Device-local image.
+    VkImageCreateInfo imageInfo{};
+    imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    imageInfo.imageType = VK_IMAGE_TYPE_2D;
+    imageInfo.format = VK_FORMAT_R8G8B8A8_SRGB;
+    imageInfo.extent = VkExtent3D{width, height, 1};
+    imageInfo.mipLevels = 1; // no mip chain yet (single level)
+    imageInfo.arrayLayers = 1;
+    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo allocationInfo{};
+    allocationInfo.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation allocation = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vmaCreateImage(renderContext.allocator, &imageInfo, &allocationInfo, &image,
+                                &allocation, nullptr));
+
+    // 3. One-off copy submission: UNDEFINED -> TRANSFER_DST -> SHADER_READ_ONLY.
+    VkCommandBufferAllocateInfo allocateInfo{};
+    allocateInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocateInfo.commandPool = uploadPool;
+    allocateInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocateInfo.commandBufferCount = 1;
+    VkCommandBuffer uploadCommandBuffer = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vkAllocateCommandBuffers(renderContext.device, &allocateInfo,
+                                          &uploadCommandBuffer));
+
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VLK_VK_CHECK(vkBeginCommandBuffer(uploadCommandBuffer, &beginInfo));
+
+    VkImageMemoryBarrier toTransfer{};
+    toTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    toTransfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toTransfer.image = image;
+    toTransfer.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toTransfer.srcAccessMask = 0;
+    toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(uploadCommandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                         &toTransfer);
+
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = VkExtent3D{width, height, 1};
+    vkCmdCopyBufferToImage(uploadCommandBuffer, stagingBuffer, image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+    VkImageMemoryBarrier toShaderRead{};
+    toShaderRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    toShaderRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    toShaderRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    toShaderRead.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toShaderRead.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    toShaderRead.image = image;
+    toShaderRead.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    toShaderRead.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    toShaderRead.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(uploadCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1,
+                         &toShaderRead);
+
+    VLK_VK_CHECK(vkEndCommandBuffer(uploadCommandBuffer));
+
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence uploadFence = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vkCreateFence(renderContext.device, &fenceInfo, nullptr, &uploadFence));
+
+    VkSubmitInfo submitInfo{};
+    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1;
+    submitInfo.pCommandBuffers = &uploadCommandBuffer;
+    VLK_VK_CHECK(vkQueueSubmit(renderContext.graphicsQueue, 1, &submitInfo, uploadFence));
+    VLK_VK_CHECK(vkWaitForFences(renderContext.device, 1, &uploadFence, VK_TRUE, UINT64_MAX));
+
+    // 4. Cleanup + view + sampler.
+    vkDestroyFence(renderContext.device, uploadFence, nullptr);
+    vkFreeCommandBuffers(renderContext.device, uploadPool, 1, &uploadCommandBuffer);
+    vmaDestroyBuffer(renderContext.allocator, stagingBuffer, stagingAllocation);
+
+    VkImageViewCreateInfo viewInfo{};
+    viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    viewInfo.image = image;
+    viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    viewInfo.format = VK_FORMAT_R8G8B8A8_SRGB;
+    viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView view = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vkCreateImageView(renderContext.device, &viewInfo, nullptr, &view));
+
+    VkFormatProperties formatProperties{};
+    vkGetPhysicalDeviceFormatProperties(renderContext.physicalDevice, VK_FORMAT_R8G8B8A8_SRGB,
+                                        &formatProperties);
+    const bool linearFilterable =
+        (formatProperties.optimalTilingFeatures &
+         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+    const VkFilter filter = linearFilterable ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+
+    VkSamplerCreateInfo samplerInfo{};
+    samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerInfo.magFilter = filter;
+    samplerInfo.minFilter = filter;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    samplerInfo.maxAnisotropy = 1.0f;
+    samplerInfo.minLod = 0.0f;
+    samplerInfo.maxLod = 0.0f; // single mip level
+    VkSampler sampler = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vkCreateSampler(renderContext.device, &samplerInfo, nullptr, &sampler));
+
+    const uint32_t textureId = nextTextureId++;
+    TextureResources& resources = textures[textureId];
+    resources.image = image;
+    resources.allocation = allocation;
+    resources.view = view;
+    resources.sampler = sampler;
+
+    VLK_LOG_INFO("Texture uploaded ({}x{}, sRGB RGBA8)", width, height);
+    return textureId;
+}
+
+/// Decodes an image file via stb_image (forced RGBA) and uploads it.
+uint32_t Renderer::Impl::loadTextureAsset(std::string_view path) {
+    const std::filesystem::path resolved = resolveTexturePath(path);
+    const std::string pathText = resolved.string();
+
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    stbi_uc* pixels = stbi_load(pathText.c_str(), &width, &height, &channels, 4);
+    if (pixels == nullptr) {
+        VLK_LOG_ERROR("Renderer: texture decode failed for '{}': {}", pathText,
+                      stbi_failure_reason() ? stbi_failure_reason() : "unknown error");
+        return 0;
+    }
+
+    const uint32_t textureId = createTexture(static_cast<uint32_t>(width),
+                                             static_cast<uint32_t>(height), pixels);
+    stbi_image_free(pixels);
+    return textureId;
+}
+
+/// Decodes an in-memory image via stb_image (forced RGBA) and uploads it.
+uint32_t Renderer::Impl::loadTextureMemory(const uint8_t* data, size_t size) {
+    if (data == nullptr || size == 0) {
+        VLK_LOG_ERROR("Renderer::createTextureFromMemory: empty image data");
+        return 0;
+    }
+
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    stbi_uc* pixels = stbi_load_from_memory(data, static_cast<int>(size), &width, &height,
+                                            &channels, 4);
+    if (pixels == nullptr) {
+        VLK_LOG_ERROR("Renderer: texture decode failed for in-memory image ({} bytes): {}",
+                      size, stbi_failure_reason() ? stbi_failure_reason() : "unknown error");
+        return 0;
+    }
+
+    const uint32_t textureId = createTexture(static_cast<uint32_t>(width),
+                                             static_cast<uint32_t>(height), pixels);
+    stbi_image_free(pixels);
+    return textureId;
+}
+
+void Renderer::Impl::destroyAllTextures() {
+    if (textures.empty())
+        return;
+    if (context.device != VK_NULL_HANDLE)
+        VLK_VK_CHECK(vkDeviceWaitIdle(context.device));
+    for (auto& [id, texture] : textures) {
+        if (texture.sampler != VK_NULL_HANDLE)
+            vkDestroySampler(context.device, texture.sampler, nullptr);
+        if (texture.view != VK_NULL_HANDLE)
+            vkDestroyImageView(context.device, texture.view, nullptr);
+        vmaDestroyImage(context.allocator, texture.image, texture.allocation);
+    }
+    textures.clear();
+    texturePathCache.clear();
+    nextTextureId = 1;
+    defaultWhiteTextureId = 0;
+}
+
+/// Material descriptor infra: set layout (binding 0: albedo combined image
+/// sampler, binding 1: params UBO), a pool, the params ring buffer for the
+/// legacy tint overload, the 1x1 white fallback texture and the default
+/// material set. Runs before any pipeline is built (the mesh pipeline layout
+/// references the set layout) and survives pipeline rebuilds.
+void Renderer::Impl::createMaterialRuntime() {
+    VLK_VERIFY(materialSetLayout == VK_NULL_HANDLE, "Material runtime already created");
+
+    VkPhysicalDeviceProperties deviceProperties{};
+    vkGetPhysicalDeviceProperties(context.physicalDevice, &deviceProperties);
+    materialUboAlignment = deviceProperties.limits.minUniformBufferOffsetAlignment;
+    if (materialUboAlignment == 0)
+        materialUboAlignment = 1;
+    materialRingStride = (static_cast<VkDeviceSize>(sizeof(MaterialParams)) +
+                          materialUboAlignment - 1) /
+                         materialUboAlignment * materialUboAlignment;
+
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    VkDescriptorSetLayoutCreateInfo layoutInfo{};
+    layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layoutInfo.bindingCount = 2;
+    layoutInfo.pBindings = bindings;
+    VLK_VK_CHECK(vkCreateDescriptorSetLayout(context.device, &layoutInfo, nullptr,
+                                             &materialSetLayout));
+
+    VkDescriptorPoolSize poolSizes[2]{};
+    poolSizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    poolSizes[0].descriptorCount = 1024;
+    poolSizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    poolSizes[1].descriptorCount = 1024;
+    VkDescriptorPoolCreateInfo poolInfo{};
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    poolInfo.maxSets = 1024;
+    poolInfo.poolSizeCount = 2;
+    poolInfo.pPoolSizes = poolSizes;
+    VLK_VK_CHECK(vkCreateDescriptorPool(context.device, &poolInfo, nullptr,
+                                        &materialDescriptorPool));
+
+    // Params ring buffer (host-visible, persistently mapped).
+    const VkDeviceSize ringSize = materialRingStride * kMaterialRingSlices;
+    VkBufferCreateInfo ringBufferInfo{};
+    ringBufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    ringBufferInfo.size = ringSize;
+    ringBufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    VmaAllocationCreateInfo ringAllocationInfo{};
+    ringAllocationInfo.usage = VMA_MEMORY_USAGE_AUTO;
+    ringAllocationInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+                               VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo ringAllocationResult{};
+    VLK_VK_CHECK(vmaCreateBuffer(context.allocator, &ringBufferInfo, &ringAllocationInfo,
+                                 &materialRingBuffer, &materialRingAllocation,
+                                 &ringAllocationResult));
+    materialRingMapped = ringAllocationResult.pMappedData;
+
+    // 1x1 white fallback texture (first registered texture).
+    static const uint8_t whitePixel[4] = {255, 255, 255, 255};
+    defaultWhiteTextureId = createTexture(1, 1, whitePixel);
+    VLK_VERIFY(defaultWhiteTextureId != 0, "White fallback texture failed to upload");
+
+    // Default material set: white texture + the params ring (dynamic UBO).
+    VkDescriptorSetAllocateInfo allocateInfo{};
+    allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocateInfo.descriptorPool = materialDescriptorPool;
+    allocateInfo.descriptorSetCount = 1;
+    allocateInfo.pSetLayouts = &materialSetLayout;
+    VLK_VK_CHECK(vkAllocateDescriptorSets(context.device, &allocateInfo, &defaultMaterialSet));
+
+    const TextureResources& whiteTexture = textures[defaultWhiteTextureId];
+    VkDescriptorImageInfo imageInfo{};
+    imageInfo.sampler = whiteTexture.sampler;
+    imageInfo.imageView = whiteTexture.view;
+    imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorBufferInfo bufferInfo{};
+    bufferInfo.buffer = materialRingBuffer;
+    bufferInfo.offset = 0;
+    bufferInfo.range = sizeof(MaterialParams);
+
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = defaultMaterialSet;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &imageInfo;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = defaultMaterialSet;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    writes[1].pBufferInfo = &bufferInfo;
+    vkUpdateDescriptorSets(context.device, 2, writes, 0, nullptr);
+
+    VLK_LOG_INFO("Material runtime created (params stride {} B, ring slices {})",
+                 static_cast<uint32_t>(materialRingStride), kMaterialRingSlices);
+}
+
+void Renderer::Impl::destroyMaterialRuntime() {
+    if (context.device == VK_NULL_HANDLE)
+        return;
+    // Free each material's set + params buffer (sets die with the pool too,
+    // but explicit frees keep the pool reusable across material churn).
+    for (auto& [id, material] : materials) {
+        if (material.set != VK_NULL_HANDLE)
+            vkFreeDescriptorSets(context.device, materialDescriptorPool, 1, &material.set);
+        if (material.paramsBuffer != VK_NULL_HANDLE)
+            vmaDestroyBuffer(context.allocator, material.paramsBuffer,
+                             material.paramsAllocation);
+    }
+    materials.clear();
+    nextMaterialId = 1;
+    defaultMaterialSet = VK_NULL_HANDLE;
+
+    if (materialRingBuffer != VK_NULL_HANDLE) {
+        vmaDestroyBuffer(context.allocator, materialRingBuffer, materialRingAllocation);
+        materialRingBuffer = VK_NULL_HANDLE;
+        materialRingAllocation = VK_NULL_HANDLE;
+        materialRingMapped = nullptr;
+        materialRingCursor = 0;
+    }
+    if (materialDescriptorPool != VK_NULL_HANDLE) {
+        vkDestroyDescriptorPool(context.device, materialDescriptorPool, nullptr);
+        materialDescriptorPool = VK_NULL_HANDLE;
+    }
+    if (materialSetLayout != VK_NULL_HANDLE) {
+        vkDestroyDescriptorSetLayout(context.device, materialSetLayout, nullptr);
+        materialSetLayout = VK_NULL_HANDLE;
+    }
+}
+
+/// Resolves a material's texture path to a texture id ("" -> white
+/// fallback; unknown paths load once and cache by normalized path;
+/// failures fall back to white and are retried on the next create).
+uint32_t Renderer::Impl::resolveTextureForMaterial(const std::string& texturePath) {
+    if (texturePath.empty() || defaultWhiteTextureId == 0)
+        return defaultWhiteTextureId;
+    const std::string key = fs::normalized(texturePath);
+    if (auto found = texturePathCache.find(key); found != texturePathCache.end())
+        return found->second;
+
+    const uint32_t textureId = loadTextureAsset(texturePath);
+    if (textureId != 0) {
+        texturePathCache[key] = textureId;
+        return textureId;
+    }
+    VLK_LOG_WARN("Renderer: material texture '{}' could not be loaded; binding the white "
+                 "fallback instead",
+                 texturePath);
+    return defaultWhiteTextureId;
+}
+
+/// Writes one MaterialParams slice into the ring (legacy tint overload) and
+/// returns the slice index for the bind's dynamic offset.
+uint32_t Renderer::Impl::writeTintSlice(const glm::vec4& tint) {
+    const uint32_t slice = materialRingCursor++ % kMaterialRingSlices;
+    const auto offset = static_cast<VkDeviceSize>(slice) * materialRingStride;
+    const MaterialParams params{tint, 48.0f}; // matches the pre-A3 shader constant
+    std::memcpy(static_cast<std::uint8_t*>(materialRingMapped) + offset, &params,
+                sizeof(MaterialParams));
+    vmaFlushAllocation(context.allocator, materialRingAllocation, offset,
+                       sizeof(MaterialParams));
+    return slice;
+}
+
 // -- Mesh storage ----------------------------------------------------------------
 
 /// Frees every registered mesh. Must run with the device idle (shutdown path;
@@ -771,8 +1256,9 @@ void Renderer::Impl::createPipelineRuntime() {
             runtime.geometryPipeline.init(context, targetRenderPass, vertexPath, fragmentPath);
 
             // Mesh pipeline: vertex input matching render::Vertex, camera UBO
-            // at set 0, 80-byte vertex-stage push constants, depth test/write
-            // on. One camera descriptor set per frame in flight.
+            // at set 0, material (albedo sampler + params UBO) at set 1,
+            // 64-byte vertex-stage push constants (model matrix), depth
+            // test/write on. One camera descriptor set per frame in flight.
             VkDescriptorSetLayoutBinding cameraBinding{};
             cameraBinding.binding = 0;
             cameraBinding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -853,8 +1339,9 @@ void Renderer::Impl::createPipelineRuntime() {
             const std::filesystem::path meshFragmentPath =
                 fs::Paths::assetPath("shaders/mesh.frag.spv");
             runtime.meshPipeline.init(context, targetRenderPass, meshVertexPath, meshFragmentPath,
-                                      sizeof(MeshPushConstants), {runtime.meshSetLayout},
-                                      &vertexInput, /*depthTestAndWrite=*/true);
+                                      sizeof(MeshPushConstants),
+                                      {runtime.meshSetLayout, materialSetLayout}, &vertexInput,
+                                      /*depthTestAndWrite=*/true);
         }
     }
 }
@@ -940,6 +1427,11 @@ bool Renderer::init(Window& window) {
                                          &impl->uploadPool));
     }
 
+    // Textures + materials: set layout, pool, params ring, white fallback.
+    // Runs before the pipelines (the mesh pipeline layout includes the
+    // material set layout).
+    impl->createMaterialRuntime();
+
     // Milestone-6: render pipeline. Default = a single scene pass straight
     // into the swapchain (the milestone-2 behavior); a manifest next to the
     // executable replaces it.
@@ -981,18 +1473,21 @@ void Renderer::shutdown() {
     if (impl.context.device != VK_NULL_HANDLE)
         VLK_VK_CHECK(vkDeviceWaitIdle(impl.context.device));
 
-    // Reverse creation order: meshes + camera UBO + upload pool, pass
-    // runtimes (pipelines, descriptor pools, offscreen targets), swapchain
-    // framebuffers + depth images, present semaphores, the present render
-    // pass, frame resources, swapchain, then the context (allocator, surface,
-    // messenger, device, instance).
+    // Reverse creation order: meshes, pass runtimes (pipelines, descriptor
+    // pools, offscreen targets), then the material/texture runtime (the mesh
+    // pipelines reference the material set layout, so those pipelines die
+    // first), swapchain framebuffers + depth images, present semaphores, the
+    // present render pass, frame resources, swapchain, then the context
+    // (allocator, surface, messenger, device, instance).
     impl.destroyAllMeshes();
+    impl.destroyPipelineRuntime();
+    impl.destroyMaterialRuntime();
+    impl.destroyAllTextures();
     impl.destroyCameraUbo();
     if (impl.uploadPool != VK_NULL_HANDLE) {
         vkDestroyCommandPool(impl.context.device, impl.uploadPool, nullptr);
         impl.uploadPool = VK_NULL_HANDLE;
     }
-    impl.destroyPipelineRuntime();
     impl.destroySwapchainFramebuffers();
     impl.destroyPresentDone();
     if (impl.renderPass != VK_NULL_HANDLE) {
@@ -1296,6 +1791,36 @@ void Renderer::setCamera(const CameraNode* camera) {
     impl_->camera = camera;
 }
 
+// Shared tail of both drawMesh overloads: binds the mesh pipeline, the
+// camera set (0) + the material set (1, with its dynamic params offset),
+// pushes the model matrix and draws the indexed geometry.
+void Renderer::Impl::recordMeshDraw(VkCommandBuffer commandBuffer, const PassRuntime& runtime,
+                                    VkDescriptorSet cameraSet, VkDescriptorSet materialSet,
+                                    uint32_t paramsOffset, const glm::mat4& model,
+                                    const MeshBuffers& buffers) {
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, runtime.meshPipeline.handle);
+
+    // Set 0: camera UBO slice for this frame in flight; set 1: the material
+    // (its binding 1 is a UNIFORM_BUFFER_DYNAMIC descriptor -> one dynamic
+    // offset for the params slice).
+    std::array<VkDescriptorSet, 2> sets = {cameraSet, materialSet};
+    const uint32_t dynamicOffset = paramsOffset;
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            runtime.meshPipeline.layout, 0,
+                            static_cast<uint32_t>(sets.size()), sets.data(),
+                            materialSet != VK_NULL_HANDLE ? 1u : 0u,
+                            materialSet != VK_NULL_HANDLE ? &dynamicOffset : nullptr);
+
+    const MeshPushConstants pushConstants{model};
+    vkCmdPushConstants(commandBuffer, runtime.meshPipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
+                       sizeof(MeshPushConstants), &pushConstants);
+
+    VkDeviceSize vertexOffset = 0;
+    vkCmdBindVertexBuffers(commandBuffer, 0, 1, &buffers.vertexBuffer, &vertexOffset);
+    vkCmdBindIndexBuffer(commandBuffer, buffers.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+    vkCmdDrawIndexed(commandBuffer, buffers.indexCount, 1, 0, 0, 0);
+}
+
 void Renderer::drawMesh(CommandBuffer* cmd, const GpuMesh& mesh, const glm::mat4& model,
                         const glm::vec4& tintColor) {
     VLK_VERIFY(impl_ != nullptr, "Renderer::drawMesh called before init");
@@ -1322,25 +1847,57 @@ void Renderer::drawMesh(CommandBuffer* cmd, const GpuMesh& mesh, const glm::mat4
     }
     const Impl::MeshBuffers& buffers = found->second;
 
+    // Legacy path: the tint maps onto the internal default material (white
+    // fallback texture + params ring slice carrying the tint).
+    const uint32_t slice = impl.writeTintSlice(tintColor);
+    const uint32_t paramsOffset = static_cast<uint32_t>(slice * impl.materialRingStride);
+
     VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmd->native());
-
-    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, runtime.meshPipeline.handle);
-
-    // Camera UBO slice for this frame in flight.
     const VkDescriptorSet cameraSet = runtime.meshCameraSets[impl.frameIndex];
-    if (cameraSet != VK_NULL_HANDLE) {
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                runtime.meshPipeline.layout, 0, 1, &cameraSet, 0, nullptr);
+    Impl::recordMeshDraw(commandBuffer, runtime, cameraSet, impl.defaultMaterialSet,
+                         paramsOffset, model, buffers);
+}
+
+void Renderer::drawMesh(CommandBuffer* cmd, const GpuMesh& mesh, const glm::mat4& model,
+                        const Material& material) {
+    VLK_VERIFY(impl_ != nullptr, "Renderer::drawMesh called before init");
+    VLK_VERIFY(cmd != nullptr && cmd->native() != nullptr,
+               "Renderer::drawMesh called with no active command buffer");
+
+    if (!mesh.valid()) {
+        VLK_LOG_WARN("Renderer::drawMesh called with an invalid mesh; ignoring");
+        return;
+    }
+    if (!material.valid()) {
+        VLK_LOG_WARN("Renderer::drawMesh called with an invalid material; ignoring");
+        return;
     }
 
-    const Impl::MeshPushConstants pushConstants{model, tintColor};
-    vkCmdPushConstants(commandBuffer, runtime.meshPipeline.layout, VK_SHADER_STAGE_VERTEX_BIT, 0,
-                       sizeof(Impl::MeshPushConstants), &pushConstants);
+    Impl& impl = *impl_;
+    if (impl.passRuntimes.empty())
+        return;
+    const Impl::PassRuntime& runtime = impl.passRuntimes.front();
+    if (runtime.meshPipeline.handle == VK_NULL_HANDLE)
+        return;
 
-    VkDeviceSize vertexOffset = 0;
-    vkCmdBindVertexBuffers(commandBuffer, 0, 1, &buffers.vertexBuffer, &vertexOffset);
-    vkCmdBindIndexBuffer(commandBuffer, buffers.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(commandBuffer, buffers.indexCount, 1, 0, 0, 0);
+    const auto meshFound = impl.meshes.find(mesh.id_);
+    if (meshFound == impl.meshes.end()) {
+        VLK_LOG_WARN("Renderer::drawMesh: mesh {} is not registered (already destroyed?); ignoring",
+                     mesh.id_);
+        return;
+    }
+    const auto materialFound = impl.materials.find(material.id_);
+    if (materialFound == impl.materials.end()) {
+        VLK_LOG_WARN("Renderer::drawMesh: material {} is not registered (already destroyed?); "
+                     "ignoring",
+                     material.id_);
+        return;
+    }
+
+    VkCommandBuffer commandBuffer = static_cast<VkCommandBuffer>(cmd->native());
+    const VkDescriptorSet cameraSet = runtime.meshCameraSets[impl.frameIndex];
+    Impl::recordMeshDraw(commandBuffer, runtime, cameraSet, materialFound->second.set,
+                         /*paramsOffset=*/0, model, meshFound->second);
 }
 
 uint32_t Renderer::createMesh(const MeshData& data) {
@@ -1459,6 +2016,195 @@ void Renderer::destroyMesh(uint32_t meshId) {
     vmaDestroyBuffer(impl.context.allocator, found->second.indexBuffer,
                      found->second.indexAllocation);
     impl.meshes.erase(found);
+}
+
+// -- Textures -------------------------------------------------------------------
+
+uint32_t Renderer::createTextureFromAsset(std::string_view assetPath) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::createTextureFromAsset called before init; ignoring");
+        return 0;
+    }
+    return impl_->loadTextureAsset(assetPath);
+}
+
+uint32_t Renderer::createTextureFromMemory(const uint8_t* data, size_t size) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::createTextureFromMemory called before init; ignoring");
+        return 0;
+    }
+    return impl_->loadTextureMemory(data, size);
+}
+
+uint32_t Renderer::createTextureFromPixels(uint32_t width, uint32_t height, const uint8_t* rgba) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::createTextureFromPixels called before init; ignoring");
+        return 0;
+    }
+    return impl_->createTexture(width, height, rgba);
+}
+
+void Renderer::destroyTexture(uint32_t textureId) {
+    if (impl_ == nullptr || textureId == 0 || textureId == impl_->defaultWhiteTextureId)
+        return;
+
+    Impl& impl = *impl_;
+    const auto found = impl.textures.find(textureId);
+    if (found == impl.textures.end())
+        return;
+
+    // The image may still be sampled by the last submitted frame; go through
+    // the device idle before freeing (textures are destroyed rarely).
+    if (impl.context.device != VK_NULL_HANDLE)
+        VLK_VK_CHECK(vkDeviceWaitIdle(impl.context.device));
+
+    if (found->second.sampler != VK_NULL_HANDLE)
+        vkDestroySampler(impl.context.device, found->second.sampler, nullptr);
+    if (found->second.view != VK_NULL_HANDLE)
+        vkDestroyImageView(impl.context.device, found->second.view, nullptr);
+    vmaDestroyImage(impl.context.allocator, found->second.image, found->second.allocation);
+    impl.textures.erase(found);
+}
+
+// -- Materials -------------------------------------------------------------------
+
+uint32_t Renderer::createMaterial(const MaterialData& data) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::createMaterial called before init; ignoring");
+        return 0;
+    }
+
+    Impl& impl = *impl_;
+    // Texture resolution: explicit asset path (loaded + cached by path) wins
+    // over a pre-uploaded texture handle; neither -> white fallback. Handles
+    // that don't exist in the registry are ignored (already destroyed).
+    uint32_t textureId = impl.defaultWhiteTextureId;
+    if (!data.texturePath.empty()) {
+        textureId = impl.resolveTextureForMaterial(data.texturePath);
+    } else if (data.textureId != 0 && impl.textures.contains(data.textureId)) {
+        textureId = data.textureId;
+    }
+    const auto textureFound = impl.textures.find(textureId);
+    if (textureFound == impl.textures.end()) {
+        VLK_LOG_ERROR("Renderer::createMaterial: material texture {} is missing", textureId);
+        return 0;
+    }
+    const Impl::TextureResources& texture = textureFound->second;
+
+    // Params UBO: a single persistently mapped slice written once (the
+    // material is an immutable snapshot).
+    VkBuffer paramsBuffer = VK_NULL_HANDLE;
+    VmaAllocation paramsAllocation = VK_NULL_HANDLE;
+    void* paramsMapped = nullptr;
+    paramsBuffer = createVmaBuffer(
+        impl.context.allocator, sizeof(Impl::MaterialParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT |
+            VMA_ALLOCATION_CREATE_MAPPED_BIT,
+        VMA_MEMORY_USAGE_AUTO, paramsAllocation, &paramsMapped);
+    const Impl::MaterialParams params{data.albedoTint, data.shininess};
+    std::memcpy(paramsMapped, &params, sizeof(Impl::MaterialParams));
+    VLK_VK_CHECK(vmaFlushAllocation(impl.context.allocator, paramsAllocation, 0,
+                                    sizeof(Impl::MaterialParams)));
+
+    // Descriptor set: binding 0 = albedo texture, binding 1 = params
+    // (UNIFORM_BUFFER_DYNAMIC; bound with offset 0 — the material's buffer
+    // holds exactly one slice).
+    VkDescriptorSetAllocateInfo allocateInfo{};
+    allocateInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocateInfo.descriptorPool = impl.materialDescriptorPool;
+    allocateInfo.descriptorSetCount = 1;
+    allocateInfo.pSetLayouts = &impl.materialSetLayout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VLK_VK_CHECK(vkAllocateDescriptorSets(impl.context.device, &allocateInfo, &set));
+
+    VkDescriptorImageInfo imageInfo{};
+    imageInfo.sampler = texture.sampler;
+    imageInfo.imageView = texture.view;
+    imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorBufferInfo bufferInfo{};
+    bufferInfo.buffer = paramsBuffer;
+    bufferInfo.offset = 0;
+    bufferInfo.range = sizeof(Impl::MaterialParams);
+
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &imageInfo;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    writes[1].pBufferInfo = &bufferInfo;
+    vkUpdateDescriptorSets(impl.context.device, 2, writes, 0, nullptr);
+
+    const uint32_t materialId = impl.nextMaterialId++;
+    Impl::MaterialGpu& materialGpu = impl.materials[materialId];
+    materialGpu.set = set;
+    materialGpu.paramsBuffer = paramsBuffer;
+    materialGpu.paramsAllocation = paramsAllocation;
+
+    VLK_LOG_INFO("Material created (texture {}, tint ({:.3f}, {:.3f}, {:.3f}, {:.3f}), "
+                 "shininess {})",
+                 textureId, data.albedoTint.r, data.albedoTint.g, data.albedoTint.b,
+                 data.albedoTint.a, data.shininess);
+    return materialId;
+}
+
+void Renderer::destroyMaterial(uint32_t materialId) {
+    if (impl_ == nullptr || materialId == 0)
+        return;
+
+    Impl& impl = *impl_;
+    const auto found = impl.materials.find(materialId);
+    if (found == impl.materials.end())
+        return;
+
+    // The descriptor set may still be referenced by the last submitted frame;
+    // go through the device idle before freeing (materials are destroyed
+    // rarely).
+    if (impl.context.device != VK_NULL_HANDLE)
+        VLK_VK_CHECK(vkDeviceWaitIdle(impl.context.device));
+
+    vkFreeDescriptorSets(impl.context.device, impl.materialDescriptorPool, 1, &found->second.set);
+    vmaDestroyBuffer(impl.context.allocator, found->second.paramsBuffer,
+                     found->second.paramsAllocation);
+    impl.materials.erase(found);
+}
+
+// -- Cached mesh assets ----------------------------------------------------------
+
+GpuMesh Renderer::createOrGetMeshFromAsset(std::string_view assetPath) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::createOrGetMeshFromAsset called before init; ignoring");
+        return {};
+    }
+
+    Impl& impl = *impl_;
+    const std::string key = fs::normalized(assetPath);
+    if (auto found = impl.meshPathCache.find(key); found != impl.meshPathCache.end()) {
+        GpuMesh cached;
+        cached.owner_ = this;
+        cached.id_ = found->second.id;
+        cached.indexCount_ = found->second.indexCount;
+        return cached;
+    }
+
+    const MeshData data = loadMesh(assetPath);
+    if (data.vertices.empty() || data.indices.empty()) {
+        VLK_LOG_ERROR("Renderer: mesh asset '{}' could not be loaded", assetPath);
+        return {};
+    }
+
+    GpuMesh mesh;
+    mesh.owner_ = this;
+    mesh.id_ = createMesh(data);
+    mesh.indexCount_ = static_cast<uint32_t>(data.indices.size());
+    impl.meshPathCache[key] = {mesh.id_, mesh.indexCount_};
+    return mesh;
 }
 
 bool Renderer::applyPipeline(const RenderPipeline& pipeline) {
