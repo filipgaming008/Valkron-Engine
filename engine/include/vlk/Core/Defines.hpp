@@ -22,7 +22,10 @@
     #define VLK_COMPILER_GCC 1
 #endif
 
-#if defined(VLK_PLATFORM_WINDOWS)
+// Static builds carry no export machinery: VLK_API vanishes.
+#if defined(VLK_STATIC_BUILD)
+    #define VLK_API
+#elif defined(_WIN32)
     #if defined(VLK_BUILD)
         #define VLK_API __declspec(dllexport)
     #else

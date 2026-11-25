@@ -25,3 +25,13 @@
 [submodule "engine/vendor/jolt"]
 	path = engine/vendor/jolt
 	url = https://github.com/jrouwe/JoltPhysics
+[submodule "engine/vendor/imgui"]
+	path = engine/vendor/imgui
+	url = https://github.com/ocornut/imgui
+	branch = docking
+[submodule "engine/vendor/lua"]
+	path = engine/vendor/lua
+	url = https://github.com/lua/lua
+[submodule "engine/vendor/sol2"]
+	path = engine/vendor/sol2
+	url = https://github.com/ThePhD/sol2

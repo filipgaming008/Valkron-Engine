@@ -1,10 +1,16 @@
 # ---------------------------------------------------------------------------
-# Valkron engine — shared library
+# Valkron engine — shared or static library (VALKRON_STATIC)
 # ---------------------------------------------------------------------------
 
 find_package(Vulkan REQUIRED)
 
-add_library(Valkron SHARED)
+if(VALKRON_STATIC)
+    set(VLK_LIB_TYPE STATIC)
+else()
+    set(VLK_LIB_TYPE SHARED)
+endif()
+
+add_library(Valkron ${VLK_LIB_TYPE})
 add_library(Valkron::Valkron ALIAS Valkron)
 
 target_compile_features(Valkron PUBLIC cxx_std_23)
@@ -12,6 +18,10 @@ target_compile_features(Valkron PUBLIC cxx_std_23)
 target_include_directories(Valkron PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 
 target_compile_definitions(Valkron PRIVATE VLK_BUILD)
+if(VALKRON_STATIC)
+    # Consumers must also drop the dllimport/export machinery.
+    target_compile_definitions(Valkron PUBLIC VLK_STATIC_BUILD)
+endif()
 
 file(GLOB_RECURSE VLK_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 # Third-party implementation TUs belong to their own static libs (vlk_vma).
@@ -43,15 +53,15 @@ add_subdirectory(vendor/glm)
 
 # stb (header-only image loaders)
 add_library(vlk_stb INTERFACE)
-target_include_directories(vlk_stb INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/stb")
+target_include_directories(vlk_stb SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/stb")
 
 # cgltf (glTF loader; implementation compiled in engine sources)
 add_library(vlk_cgltf INTERFACE)
-target_include_directories(vlk_cgltf INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/cgltf")
+target_include_directories(vlk_cgltf SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/cgltf")
 
 # nlohmann/json (single header)
 add_library(vlk_json INTERFACE)
-target_include_directories(vlk_json INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json")
+target_include_directories(vlk_json SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/json")
 
 # volk (Vulkan loader; Vulkan is resolved dynamically at runtime)
 add_library(vlk_volk STATIC vendor/volk/volk.c)
@@ -69,6 +79,19 @@ add_library(vlk_miniaudio STATIC "${CMAKE_CURRENT_SOURCE_DIR}/src/ThirdParty/min
 target_include_directories(vlk_miniaudio PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/vendor/miniaudio")
 find_library(MA_DL_LIB dl REQUIRED)
 target_link_libraries(vlk_miniaudio PUBLIC pthread "${MA_DL_LIB}" m)
+
+# Lua 5.4 (vendored sources; excludes the standalone interpreter mains)
+file(GLOB VLK_LUA_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua/*.c")
+list(FILTER VLK_LUA_SOURCES EXCLUDE REGEX "/(lua|luac|onelua|linit|ltoplevel)\\.c$")
+add_library(vlk_lua STATIC ${VLK_LUA_SOURCES})
+target_include_directories(vlk_lua SYSTEM PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua")
+find_library(LUA_M_LIB m REQUIRED)
+target_link_libraries(vlk_lua PUBLIC "${LUA_M_LIB}")
+
+# sol2 (header-only C++ bindings)
+add_library(vlk_sol2 INTERFACE)
+target_include_directories(vlk_sol2 SYSTEM INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}/vendor/sol2/include")
+target_link_libraries(vlk_sol2 INTERFACE vlk_lua)
 
 # Jolt Physics (vendored; Jolt.cmake defines the static target itself).
 # It resets CMAKE_CXX_STANDARD to 17 for its own sources — save/restore ours.
@@ -88,5 +111,6 @@ target_link_libraries(Valkron
         vlk_volk
         vlk_vma
         vlk_miniaudio
+        vlk_sol2
         Jolt::Jolt
 )
