@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vlk/Core/Defines.hpp"
+#include "vlk/Core/EngineContext.hpp"
 #include "vlk/Serialize/Serialize.hpp"
 
 #include <glm/glm.hpp>
@@ -53,9 +54,15 @@ public:
     PhysicsWorld(const PhysicsWorld&) = delete;
     PhysicsWorld& operator=(const PhysicsWorld&) = delete;
 
-    /// Application-owned instance nodes attach to via get() (null-safe:
-    /// nodes skip body creation when no world exists, e.g. in unit tests).
-    static PhysicsWorld* get() { return sInstance_; }
+/// Application-owned instance nodes attach to via get() (null-safe:
+/// nodes skip body creation when no world exists, e.g. in unit tests).
+/// Resolution order: the frame's EngineContext (Application-run path),
+/// then the process instance (headless tests that init their own world).
+static PhysicsWorld* get() {
+    if (sInstance_ != nullptr)
+        return sInstance_;
+    return currentContext() != nullptr ? currentContext()->physics : nullptr;
+}
 
     /// Initializes the Jolt backend (types are registered once per process)
     /// and the simulation system.

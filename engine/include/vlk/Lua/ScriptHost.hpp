@@ -21,6 +21,8 @@ class Node;
 /// tooling). Raised script errors funnel through reportError().
 class VLK_API ScriptHost {
 public:
+    /// Resolution order: the frame's EngineContext (Application-run path),
+    /// then the process instance (headless tests that configure their own).
     static ScriptHost& get();
 
     /// Points the host at the live engine systems. Passing nullptr for `bus`

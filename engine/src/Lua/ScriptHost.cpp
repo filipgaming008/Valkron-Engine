@@ -1,11 +1,17 @@
 #include "vlk/Lua/ScriptHost.hpp"
 
+#include "vlk/Core/EngineContext.hpp"
+
 #include "vlk/Core/Log.hpp"
 #include "vlk/Event/EventBus.hpp"
 
 namespace vlk {
 
 ScriptHost& ScriptHost::get() {
+    // Context-first: during an application run the frame context points at
+    // the application's host. Falls back to the process instance for tests.
+    if (currentContext() != nullptr && currentContext()->scripts != nullptr)
+        return *currentContext()->scripts;
     static ScriptHost host;
     return host;
 }

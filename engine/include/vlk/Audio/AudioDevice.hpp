@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vlk/Core/Defines.hpp"
+#include "vlk/Core/EngineContext.hpp"
 #include "vlk/Serialize/Serialize.hpp"
 
 #include <cstdint>
@@ -36,7 +37,13 @@ class VLK_API AudioDevice {
 public:
     /// Application-owned instance nodes attach to via get() (null-safe:
     /// nodes skip audio when no initialized device exists, e.g. in tests).
-    static AudioDevice* get() { return sInstance_; }
+    /// Application-owned instance (see the PhysicsWorld::get() contract);
+    /// context-first, then the process instance.
+    static AudioDevice* get() {
+        if (sInstance_ != nullptr)
+            return sInstance_;
+        return currentContext() != nullptr ? currentContext()->audio : nullptr;
+    }
 
     AudioDevice();
     ~AudioDevice();

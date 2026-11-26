@@ -1,6 +1,7 @@
 #include "vlk/Application/Application.hpp"
 
 #include "vlk/Core/Assert.hpp"
+#include "vlk/Core/EngineContext.hpp"
 #include "vlk/Core/FileSystem.hpp"
 #include "vlk/Core/Log.hpp"
 #include "vlk/Editor/Editor.hpp"
@@ -34,6 +35,7 @@ struct Application::Systems {
     std::unique_ptr<InputManager> input;
     std::unique_ptr<Renderer> renderer;
     std::unique_ptr<PhysicsWorld> physics;
+    std::unique_ptr<AudioDevice> audio;
     std::unique_ptr<Editor> editor;
     EventBus::Connection windowClosed;
     EventBus::Connection windowResized;
@@ -107,6 +109,11 @@ int Application::run() {
     systems_->physics = std::make_unique<PhysicsWorld>();
     systems_->physics->init();
 
+    // Audio device (clips are registered by AudioSourceNode onStart).
+    systems_->audio = std::make_unique<AudioDevice>();
+    if (!systems_->audio->init())
+        VLK_LOG_WARN("Audio device unavailable; audio nodes will be silent");
+
     // Register engine builtin node types for scene manifests.
     registerNodeType<TransformNode>();
     registerNodeType<RigidBodyNode>();
@@ -166,6 +173,21 @@ int Application::run() {
     float accumulator = 0.0f;
     const float maxFrameDt = 0.25f;
 
+    // The frame context: everything systems and nodes reach through
+    // vlk::context() during the loop.
+    context_ = std::make_unique<EngineContext>();
+    context_->events = &getBus();
+    context_->input = systems_->input.get();
+    context_->window = systems_->window.get();
+    context_->renderer = systems_->renderer.get();
+    context_->physics = systems_->physics.get();
+    context_->audio = systems_->audio.get();
+    context_->scenes = &SceneManager::get();
+    context_->scripts = &ScriptHost::get();
+    context_->sceneRoot = rootNode_.get();
+    context_->fixedDt = fixedDt;
+    context_->playing = true;
+
     auto lastTime = std::chrono::steady_clock::now();
 
     while (running_ && !systems_->window->shouldClose()) {
@@ -176,9 +198,15 @@ int Application::run() {
         lastTime = now;
         dt = std::min(dt, maxFrameDt);
 
+        // Publish the frame context for everything the loop ticks.
+        context_->sceneRoot = rootNode_.get();
+        context_->fixedDt = fixedDt;
+        currentContext() = context_.get();
+
         // The editor's play state gates simulation (rendering continues); its
         // input capture gates game actions (InputManager).
         const bool playing = !systems_->editor || systems_->editor->playing();
+        context_->playing = playing;
         systems_->input->setUIWantsInput(systems_->editor &&
                                          (systems_->editor->wantsMouse() ||
                                           systems_->editor->wantsKeyboard()));
@@ -231,11 +259,14 @@ int Application::run() {
 
         // Scene switches apply outside the update/render ticks; deferred
         // editor operations (Delete / reparent) follow at the same boundary.
+        currentContext() = nullptr; // context is only valid inside the loop
         SceneManager::get().applyPendingSceneChange();
         if (systems_->editor)
             systems_->editor->applyPendingNodeDestruction();
     }
 
+    currentContext() = nullptr;
+    context_.reset();
     running_ = false;
     onShutdown();
 
@@ -253,6 +284,7 @@ int Application::run() {
         systems_->editor.reset();
     }
     systems_->physics->shutdown();
+    systems_->audio->shutdown();
     // Game UI teardown precedes the renderer (owns Vulkan objects against it).
     UIRenderer::get().shutdown();
     systems_->renderer->shutdown();

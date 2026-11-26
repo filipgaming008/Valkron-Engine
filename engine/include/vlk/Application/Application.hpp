@@ -17,6 +17,7 @@ class Node;
 class SceneManager;
 class PhysicsWorld;
 class Editor;
+class EngineContext;
 struct WindowConfig;
 
 struct VLK_API AppConfig {
@@ -101,6 +102,7 @@ private:
     struct Systems;
     std::unique_ptr<Systems> systems_;
     std::shared_ptr<Node> rootNode_;
+    std::unique_ptr<EngineContext> context_;
     bool running_ = false;
 };
 
