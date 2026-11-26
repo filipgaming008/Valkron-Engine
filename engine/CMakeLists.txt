@@ -132,6 +132,11 @@ target_compile_definitions(vlk_imgui PUBLIC
     ImDrawIdx=unsigned          # 16-bit indices default; Vulkan backend warns otherwise
     IMGUI_IMPL_VULKAN_USE_VOLK  # backend resolves Vulkan functions through volk
 )
+# imgui_impl_glfw.cpp doesn't define GLFW_INCLUDE_NONE (imgui expects the app
+# to do it; the engine TUs do) and pulls in GL/gl.h by default, which CI
+# machines don't have. PRIVATE: glfw's own build forbids header-option macros,
+# and engine sources manage their own defines.
+target_compile_definitions(vlk_imgui PRIVATE GLFW_INCLUDE_NONE)
 target_link_libraries(vlk_imgui PUBLIC vlk_volk glfw)
 
 # Jolt Physics (vendored; Jolt.cmake defines the static target itself).
