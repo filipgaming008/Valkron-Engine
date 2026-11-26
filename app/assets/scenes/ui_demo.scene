@@ -153,6 +153,7 @@
                                 "anchors": [0.0, 0.0, 0.0, 0.0],
                                 "offsets": [306.0, -72.0, 706.0, 92.0],
                                 "opacity": 0.95,
+                                "contextMenu": ["Add cube", "Remove", "Properties"],
                                 "styleOverride": {
                                     "cornerRadius": 14.0,
                                     "borderWidth": 2.0,
@@ -280,6 +281,116 @@
                                         "focusable": true,
                                         "placeholder": "Password",
                                         "password": true
+                                    }
+                                ]
+                            },
+                            {
+                                "type": "MenuBar",
+                                "name": "menu-bar",
+                                "anchors": [0.0, 0.0, 1.0, 0.0],
+                                "offsets": [0.0, 0.0, 0.0, 36.0],
+                                "children": [
+                                    {
+                                        "type": "Menu",
+                                        "name": "menu-file",
+                                        "offsets": [0.0, 0.0, 90.0, 36.0],
+                                        "text": "File",
+                                        "children": [
+                                            {
+                                                "type": "MenuItem",
+                                                "name": "menu-file-new",
+                                                "offsets": [0.0, 0.0, 170.0, 30.0],
+                                                "text": "New",
+                                                "shortcut": "Ctrl+N",
+                                                "connections": [
+                                                    {"signal": "triggered", "to": "confirm-dialog", "slot": "open"}
+                                                ]
+                                            },
+                                            {
+                                                "type": "MenuItem",
+                                                "name": "menu-file-open",
+                                                "offsets": [0.0, 0.0, 170.0, 30.0],
+                                                "text": "Open",
+                                                "shortcut": "Ctrl+O"
+                                            },
+                                            {
+                                                "type": "MenuItem",
+                                                "name": "menu-file-save",
+                                                "offsets": [0.0, 0.0, 170.0, 30.0],
+                                                "text": "Save",
+                                                "shortcut": "Ctrl+S"
+                                            },
+                                            {
+                                                "type": "MenuItem",
+                                                "name": "menu-file-quit",
+                                                "offsets": [0.0, 0.0, 170.0, 30.0],
+                                                "text": "Quit",
+                                                "shortcut": "Alt+F4"
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                            {
+                                "type": "Dialog",
+                                "name": "confirm-dialog",
+                                "anchors": [0.0, 0.0, 1.0, 1.0],
+                                "offsets": [0.0, 0.0, 0.0, 0.0],
+                                "title": "New scene",
+                                "panelWidth": 420.0,
+                                "panelHeight": 240.0,
+                                "visible": false,
+                                "children": [
+                                    {
+                                        "type": "Label",
+                                        "name": "dialog-message",
+                                        "anchors": [0.0, 0.0, 1.0, 1.0],
+                                        "offsets": [16.0, 12.0, -16.0, -12.0],
+                                        "text": "Start a new scene? Unsaved changes are lost.",
+                                        "fontSize": 20.0,
+                                        "textColor": [0.9, 0.93, 0.97, 1.0]
+                                    },
+                                    {
+                                        "type": "Button",
+                                        "name": "dialog-confirm",
+                                        "anchors": [0.58, 1.0, 0.79, 1.0],
+                                        "offsets": [0.0, -52.0, 0.0, -16.0],
+                                        "focusable": true,
+                                        "children": [
+                                            {
+                                                "type": "Label",
+                                                "name": "dialog-confirm-label",
+                                                "anchors": [0.0, 0.0, 1.0, 1.0],
+                                                "offsets": [0.0, 0.0, 0.0, 0.0],
+                                                "text": "Confirm",
+                                                "fontSize": 18.0,
+                                                "textColor": [1.0, 1.0, 1.0, 1.0]
+                                            }
+                                        ],
+                                        "connections": [
+                                            {"signal": "pressed", "to": "confirm-dialog", "slot": "confirm"}
+                                        ]
+                                    },
+                                    {
+                                        "type": "Button",
+                                        "name": "dialog-cancel",
+                                        "anchors": [0.21, 1.0, 0.42, 1.0],
+                                        "offsets": [0.0, -52.0, 0.0, -16.0],
+                                        "focusable": true,
+                                        "children": [
+                                            {
+                                                "type": "Label",
+                                                "name": "dialog-cancel-label",
+                                                "anchors": [0.0, 0.0, 1.0, 1.0],
+                                                "offsets": [0.0, 0.0, 0.0, 0.0],
+                                                "text": "Cancel",
+                                                "fontSize": 18.0,
+                                                "textColor": [1.0, 1.0, 1.0, 1.0]
+                                            }
+                                        ],
+                                        "connections": [
+                                            {"signal": "pressed", "to": "confirm-dialog", "slot": "cancel"}
+                                        ]
                                     }
                                 ]
                             }

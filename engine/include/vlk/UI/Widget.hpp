@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace vlk {
 
@@ -134,6 +135,87 @@ public:
         onFocusChanged();
     }
 
+    // -- Popups, modality + input capture (UI-5) --------------------------------
+    //
+    // LAYERING RULE: widgets whose isPopupLayer() is true (an open Menu
+    // dropdown, PopupMenu or Dialog) render ABOVE every normal widget — the
+    // paint traversal (paintWidgets) runs a MAIN pass that skips popup
+    // subtrees, then a POPUP pass that paints them last (in tree order).
+    //
+    // INPUT-CAPTURE CONTRACT: opening a popup/dialog pushes it onto the
+    // capture stack (captureRoot() = top-most). While a root owns capture:
+    //   - widgets OUTSIDE it freeze their hover state,
+    //   - clicks outside are consumed (never delivered behind): the first
+    //     outside widget in subscription order closes the popup when
+    //     closesOnOutsideClick() (menus); dialogs block without closing
+    //     (modality) — the popup's own pre-base subscription catches clicks
+    //     landing on empty space,
+    //   - the popup takes focus on open (defocusing everything else) and
+    //     handles its keys while it is the capture root (Esc/arrows/Enter).
+    //
+    // The base mouse routing below implements the outside half of the
+    // contract; MenuPopup/Dialog (vlk/UI/Menu.hpp) implement the popup half.
+
+    /// True while this widget's subtree paints in the popup layer (an OPEN
+    /// popup — closed ones paint nothing and stay in the main pass).
+    virtual bool isPopupLayer() const { return false; }
+
+    /// Called on the active capture root when a click lands outside it.
+    /// Menus close; dialogs deliberately stay open (modality).
+    virtual void onCaptureOutsideClick() {}
+
+    /// Whether the capture root closes itself on an outside click (menus:
+    /// yes; dialogs: no — they only consume the click).
+    virtual bool closesOnOutsideClick() const { return true; }
+
+    /// The region the capture covers (popups may extend past their widget's
+    /// own rect — a Menu's dropdown hangs below its bar button).
+    virtual bool captureContains(glm::vec2 point) const { return hitTest(point); }
+
+    /// Right-click hook (button 1 on a hovered widget). The default opens
+    /// this widget's `contextMenu` popup (when the property lists items and
+    /// the menu module is linked — see setContextMenuOpener).
+    ///
+    /// DEFERRAL CONTRACT: opening builds + STARTS a PopupMenu subtree, which
+    /// subscribes to the EventBus — and EventBus handlers run under the
+    /// bus lock (subscribing inside one deadlocks). The open is therefore
+    /// QUEUED here and executed by flushDeferredContextMenus(), called from
+    /// the widget tick (the Application's frame) and from tests right after
+    /// the synthetic right-click.
+    virtual void onContextMenu(glm::vec2 point);
+
+    /// Runs the queued context-menu opens (see onContextMenu). Idempotent.
+    static void flushDeferredContextMenus();
+
+    /// The active capture root (top-most open popup/dialog), or nullptr.
+    static WidgetNode* captureRoot();
+    static void pushCapture(WidgetNode* popupRoot);
+    static void popCapture(WidgetNode* popupRoot);
+
+    /// True when `widget` is this widget or a descendant of it — i.e. input
+    /// that may pass through while THIS widget owns the capture.
+    bool captures(const WidgetNode& widget) const {
+        return &widget == this || widget.isDescendantOf(this);
+    }
+
+    /// Last cursor position seen by the base MouseMoved routing (MouseButton
+    /// events carry no position — right-clicks/context menus use this).
+    static glm::vec2 lastCursorPosition();
+    static void trackCursorPosition(glm::vec2 position);
+
+    /// Hook installed by the menu module (Menu.cpp static init): opens a
+    /// PopupMenu with `owner`'s `contextMenu` items at the point. Null when
+    /// no menu implementation is linked. Kept as a free function pointer so
+    /// Widget.hpp stays decoupled from Menu.hpp.
+    using ContextMenuOpener = void (*)(WidgetNode& owner, glm::vec2 point);
+    static void setContextMenuOpener(ContextMenuOpener opener);
+
+    /// Right-click context menu owned by this widget: the item LABELS. A
+    /// right-click on the widget opens a PopupMenu listing them (created
+    /// lazily as a child named "<name>-context-menu"). Serialized as the
+    /// "contextMenu" string array when non-empty.
+    std::vector<std::string> contextMenu;
+
     /// Programmatic interaction entry points (the UI event routing in
     /// onStart calls these; tests use them directly).
     virtual void onMouseEnter() {}
@@ -218,11 +300,28 @@ protected:
     /// rects survive the frame.
     virtual bool positionsChildren() const { return false; }
 
+    /// The parent rect THIS widget lays out against (UI-5). The default is
+    /// the caller's parent rect; chrome widgets override it to dock to the
+    /// SCREEN (the outermost ancestor widget's rect) wherever they are
+    /// authored in the tree — MenuBar docks the top edge, Dialog spans the
+    /// whole screen for its dim overlay.
+    virtual UIRect layoutParentRect(const UIRect& parentRect) const { return parentRect; }
+
     virtual void onFocusChanged() {}
 
 private:
+    /// One paint pass over `node`'s widget children. `popupLayer` selects the
+    /// pass mode: false = the MAIN pass (popup subtrees are skipped — they
+    /// paint in the popup pass below), true = the POPUP pass (everything
+    /// paints inline, nested popups included).
     static void paintWidgetChildren(Node& node, const UIRect& parentRect, UIBatch& batch,
-                                    float parentOpacity);
+                                    float parentOpacity, bool popupLayer);
+
+    /// The popup pass: walks the tree in order and paints every visible
+    /// isPopupLayer() subtree AFTER all normal widgets (the UI-5 layering
+    /// rule — popups render above everything).
+    static void paintPopupLayer(Node& node, const UIRect& parentRect, UIBatch& batch,
+                                float parentOpacity);
 
     EventBus::Connection mouseMoved_;
     EventBus::Connection mousePressed_;

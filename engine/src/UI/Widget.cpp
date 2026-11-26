@@ -19,11 +19,13 @@ void WidgetNode::layout(const UIRect& parentRect) {
     // Godot-style anchors+offsets: each edge = anchored corner position plus
     // its offset (offsets.x/y = distance from min corner, offsets.z/w =
     // distance from max corner; equal anchors => offsets.z/w are measured
-    // from the same edge as x/y).
-    const float minX = parentRect.x + anchors.x * parentRect.width + offsets.x;
-    const float minY = parentRect.y + anchors.y * parentRect.height + offsets.y;
-    const float maxX = parentRect.x + anchors.z * parentRect.width + offsets.z;
-    const float maxY = parentRect.y + anchors.w * parentRect.height + offsets.w;
+    // from the same edge as x/y). Chrome widgets (MenuBar/Dialog) resolve
+    // the parent rect to the screen via layoutParentRect.
+    const UIRect resolvedParent = layoutParentRect(parentRect);
+    const float minX = resolvedParent.x + anchors.x * resolvedParent.width + offsets.x;
+    const float minY = resolvedParent.y + anchors.y * resolvedParent.height + offsets.y;
+    const float maxX = resolvedParent.x + anchors.z * resolvedParent.width + offsets.z;
+    const float maxY = resolvedParent.y + anchors.w * resolvedParent.height + offsets.w;
 
     rect.x = minX;
     rect.y = minY;
@@ -55,10 +57,19 @@ glm::vec2 WidgetNode::preferredSize() const {
 }
 
 // -- Event wiring (mouse interaction) ------------------------------------------
+//
+// UI-5 capture contract (see WidgetNode's class-level doc): the base routing
+// implements the OUTSIDE half — while a popup/dialog owns the capture,
+// widgets outside it freeze their hover, and their clicks are consumed
+// (closing the popup when its contract says so) instead of reacting.
 
 void WidgetNode::onStart() {
     auto* self = this;
     mouseMoved_ = EventBus::get().subscribe<MouseMoved>([self](const MouseMoved& e) {
+        trackCursorPosition({static_cast<float>(e.x), static_cast<float>(e.y)});
+        if (const WidgetNode* capture = captureRoot();
+            capture != nullptr && !capture->captures(*self))
+            return false; // hover frozen behind an open popup/dialog
         const bool inside = self->hitTest({static_cast<float>(e.x), static_cast<float>(e.y)});
         if (inside && !self->hovered) {
             self->hovered = true;
@@ -71,18 +82,43 @@ void WidgetNode::onStart() {
     });
     mousePressed_ = EventBus::get().subscribe<MouseButtonPressed>(
         [self](const MouseButtonPressed& e) {
+            if (WidgetNode* capture = captureRoot();
+                capture != nullptr && !capture->captures(*self)) {
+                // Click outside the open popup/dialog: consume it (nothing
+                // behind reacts); menus close themselves, dialogs stay open.
+                if (self->visible && self->hovered &&
+                    (e.button == 0 || e.button == 1)) {
+                    if (capture->closesOnOutsideClick())
+                        capture->onCaptureOutsideClick();
+                    return true;
+                }
+                return false;
+            }
             // Clicks require the cursor to be over the widget (hover state is
             // maintained by MouseMoved; the button event carries no position).
-            if (e.button == 0 && self->visible && self->hovered) {
-                self->onMouseDown(self->rect.center());
-                return true; // consumed: widgets below don't react
+            if (self->visible && self->hovered) {
+                if (e.button == 0) {
+                    self->onMouseDown(self->rect.center());
+                    return true; // consumed: widgets below don't react
+                }
+                if (e.button == 1) { // UI-5: right-click opens the context menu
+                    self->onContextMenu(lastCursorPosition());
+                    return true;
+                }
             }
             return false;
         });
     mouseReleased_ = EventBus::get().subscribe<MouseButtonReleased>(
         [self](const MouseButtonReleased& e) {
-            if (e.button == 0 && self->pressed) {
-                self->onMouseUp(self->rect.center());
+            if (e.button == 0) {
+                if (const WidgetNode* capture = captureRoot();
+                    capture != nullptr && !capture->captures(*self)) {
+                    self->pressed = false; // release behind a modal: swallowed
+                    return false;
+                }
+                if (self->pressed) {
+                    self->onMouseUp(self->rect.center());
+                }
             }
             return false;
         });
@@ -92,6 +128,104 @@ void WidgetNode::onDestroy() {
     mouseMoved_.unsubscribe();
     mousePressed_.unsubscribe();
     mouseReleased_.unsubscribe();
+}
+
+// -- Popups, modality + input capture (UI-5) -------------------------------------
+
+namespace {
+
+glm::vec2& lastCursorPos() {
+    static glm::vec2 position;
+    return position;
+}
+
+std::vector<WidgetNode*>& captureStack() {
+    static std::vector<WidgetNode*> stack;
+    return stack;
+}
+
+WidgetNode::ContextMenuOpener& contextMenuOpenerFn() {
+    static WidgetNode::ContextMenuOpener opener = nullptr;
+    return opener;
+}
+
+/// Queued context-menu opens (see WidgetNode::onContextMenu's deferral
+/// contract).
+struct DeferredContextMenu {
+    std::weak_ptr<WidgetNode> owner;
+    glm::vec2 point;
+};
+std::vector<DeferredContextMenu>& deferredContextMenus() {
+    static std::vector<DeferredContextMenu> queue;
+    return queue;
+}
+
+} // namespace
+
+WidgetNode* WidgetNode::captureRoot() {
+    auto& stack = captureStack();
+    return stack.empty() ? nullptr : stack.back();
+}
+
+void WidgetNode::pushCapture(WidgetNode* popupRoot) {
+    captureStack().push_back(popupRoot);
+}
+
+void WidgetNode::popCapture(WidgetNode* popupRoot) {
+    auto& stack = captureStack();
+    for (size_t i = stack.size(); i > 0; --i) {
+        if (stack[i - 1] == popupRoot) {
+            stack.erase(stack.begin() + static_cast<long>(i) - 1);
+            return;
+        }
+    }
+}
+
+glm::vec2 WidgetNode::lastCursorPosition() {
+    return lastCursorPos();
+}
+
+void WidgetNode::trackCursorPosition(const glm::vec2 position) {
+    lastCursorPos() = position;
+}
+
+void WidgetNode::setContextMenuOpener(const ContextMenuOpener opener) {
+    contextMenuOpenerFn() = opener;
+}
+
+void WidgetNode::onContextMenu(const glm::vec2 point) {
+    if (contextMenu.empty())
+        return;
+    if (contextMenuOpenerFn() == nullptr)
+        return;
+    // Deferred (see the header's deferral contract): the opener starts a
+    // PopupMenu subtree, which subscribes to the bus — illegal inside a
+    // publish/dispatch (handlers run under the bus lock).
+    try {
+        deferredContextMenus().push_back(
+            {std::weak_ptr<WidgetNode>(
+                 std::dynamic_pointer_cast<WidgetNode>(shared_from_this())),
+             point});
+    } catch (const std::bad_weak_ptr&) {
+        // Not shared-owned: it cannot be kept alive for the deferred open.
+        VLK_LOG_WARN("WidgetNode: context menu on a non-shared-owned widget "
+                     "is ignored");
+    }
+}
+
+void WidgetNode::flushDeferredContextMenus() {
+    auto& queue = deferredContextMenus();
+    if (queue.empty())
+        return;
+    const std::vector<DeferredContextMenu> pending = std::move(queue);
+    queue.clear();
+    for (const DeferredContextMenu& entry : pending) {
+        const std::shared_ptr<WidgetNode> owner = entry.owner.lock();
+        if (owner == nullptr || owner->contextMenu.empty())
+            continue; // destroyed or its menu cleared meanwhile
+        if (const ContextMenuOpener opener = contextMenuOpenerFn())
+            opener(*owner, entry.point);
+    }
 }
 
 void WidgetNode::vlkSerializeWidget(Serializer& s) {
@@ -109,6 +243,14 @@ void WidgetNode::vlkSerializeWidget(Serializer& s) {
         // convention), re-applied on load through UIRenderer::applyThemeHint.
         if (!themeHint.empty())
             raw["theme"] = themeHint;
+        // Right-click context menu (UI-5): item labels, written only when
+        // the property lists any.
+        if (!contextMenu.empty()) {
+            SerializeNode& menuArray = raw["contextMenu"];
+            menuArray.makeArray();
+            for (const std::string& item : contextMenu)
+                menuArray.push(SerializeNode(item));
+        }
         // Partial style override: only non-zeroed fields are written — they
         // are the ones that win; zeroed fields reload as absent = inherit.
         if (styleOverride && WidgetStyle::anySet(*styleOverride)) {
@@ -143,6 +285,15 @@ void WidgetNode::vlkSerializeWidget(Serializer& s) {
             themeHint = themeNode->asString();
             if (!themeHint.empty())
                 UIRenderer::get().applyThemeHint(themeHint);
+        }
+        if (const SerializeNode* menuArray = raw.find("contextMenu");
+            menuArray != nullptr && menuArray->isArray()) {
+            contextMenu.clear();
+            for (size_t i = 0; i < menuArray->size(); ++i) {
+                if (const SerializeNode* entry = menuArray->at(i);
+                    entry != nullptr && entry->isString())
+                    contextMenu.push_back(entry->asString());
+            }
         }
         if (const SerializeNode* overNode = raw.find("styleOverride");
             overNode != nullptr && overNode->isObject()) {
@@ -179,6 +330,10 @@ WidgetStyle WidgetNode::resolvedStyle(const Theme& theme) const {
 // -- Animation (UI-3 visual richness) ---------------------------------------------
 
 void WidgetNode::onUpdate(float dt) {
+    // Deferred context-menu opens land here (they must not run inside an
+    // EventBus dispatch — see onContextMenu's deferral contract).
+    flushDeferredContextMenus();
+
     const WidgetStyle style = resolvedStyle(UIRenderer::get().theme());
     if (!fadeStarted_) {
         // First tick: anchor the fade state at the at-rest color — the color
@@ -257,6 +412,13 @@ void WidgetNode::onPaint(UIBatch& batch) {
 
 void WidgetNode::paintWidgets(Node& widgetRoot, const glm::vec2 framebufferSize,
                               UIBatch& batch) {
+    // Frame-boundary flush of the deferred context-menu opens (the queue is
+    // filled from the right-click handler, which runs under the EventBus
+    // lock and must not start widget subtrees — see onContextMenu). Flushed
+    // BEFORE the traversal so a lazily-built popup joins the tree safely
+    // (also flushed from onUpdate, which some loops gate off).
+    flushDeferredContextMenus();
+
     const UIRect screen{0.0f, 0.0f, framebufferSize.x, framebufferSize.y};
 
     if (auto* rootWidget = dynamic_cast<WidgetNode*>(&widgetRoot)) {
@@ -264,13 +426,22 @@ void WidgetNode::paintWidgets(Node& widgetRoot, const glm::vec2 framebufferSize,
         if (rootWidget->visible) {
             rootWidget->paintOpacity_ =
                 std::clamp(rootWidget->opacity, 0.0f, 1.0f);
-            rootWidget->onPaint(batch);
+            // UI-5 layering rule: the paint root never renders in the popup
+            // layer (popups are descendants — scene roots are plain panels).
+            if (!rootWidget->isPopupLayer())
+                rootWidget->onPaint(batch);
         }
         paintWidgetChildren(*rootWidget, rootWidget->rect, batch,
-                            rootWidget->paintOpacity_);
+                            rootWidget->paintOpacity_, /*popupLayer=*/false);
+        // POPUP PASS: after every normal widget, open popups/dialogs paint
+        // (tree order; a popup's subtree paints inline, nested popups
+        // included). This is what makes dropdowns/context menus/dialogs
+        // render above everything painted before them.
+        paintPopupLayer(*rootWidget, rootWidget->rect, batch, rootWidget->paintOpacity_);
         return;
     }
-    paintWidgetChildren(widgetRoot, screen, batch, 1.0f);
+    paintWidgetChildren(widgetRoot, screen, batch, 1.0f, /*popupLayer=*/false);
+    paintPopupLayer(widgetRoot, screen, batch, 1.0f);
 }
 
 /// Recursive helper: lays out the direct widget children of `node` against
@@ -285,8 +456,14 @@ void WidgetNode::paintWidgets(Node& widgetRoot, const glm::vec2 framebufferSize,
 ///
 /// `parentOpacity` accumulates the ancestors' opacity (UI-3): each widget's
 /// effective opacity is its own clamped opacity times the parent's.
+///
+/// `popupLayer` selects the pass mode (UI-5 layering rule): in the MAIN pass
+/// (false) popup subtrees (isPopupLayer) are skipped entirely — they paint
+/// later, in paintPopupLayer; in the POPUP pass (true) everything paints
+/// inline in tree order (a popup hosted inside another popup paints with its
+/// host).
 void WidgetNode::paintWidgetChildren(Node& node, const UIRect& parentRect, UIBatch& batch,
-                                     const float parentOpacity) {
+                                     const float parentOpacity, const bool popupLayer) {
     const auto* nodeWidget = dynamic_cast<const WidgetNode*>(&node);
     const bool parentArrangesChildren = nodeWidget != nullptr && nodeWidget->positionsChildren();
 
@@ -298,14 +475,51 @@ void WidgetNode::paintWidgetChildren(Node& node, const UIRect& parentRect, UIBat
                 // ancestors skip layout (non-widget containers).
                 if (!parentArrangesChildren)
                     widget->layout(parentRect);
-                if (widget->visible) {
-                    widget->paintOpacity_ =
-                        parentOpacity * std::clamp(widget->opacity, 0.0f, 1.0f);
-                    widget->onPaint(batch);
-                }
-                paintWidgetChildren(*widget, widget->rect, batch, widget->paintOpacity_);
+                if (!popupLayer && widget->isPopupLayer())
+                    return; // painted by the popup pass, after everything else
+                if (!widget->visible)
+                    return; // hidden widget: nothing paints and the subtree
+                            // hides with it (a closed Dialog's content panel)
+                widget->paintOpacity_ =
+                    parentOpacity * std::clamp(widget->opacity, 0.0f, 1.0f);
+                widget->onPaint(batch);
+                paintWidgetChildren(*widget, widget->rect, batch, widget->paintOpacity_,
+                                    popupLayer);
             } else {
-                paintWidgetChildren(child, parentRect, batch, parentOpacity);
+                paintWidgetChildren(child, parentRect, batch, parentOpacity, popupLayer);
+            }
+        },
+        /*recursive=*/false);
+}
+
+/// The popup pass (UI-5): tree-order walk that paints every visible
+/// isPopupLayer() subtree AFTER all normal widgets. Descends through normal
+/// widgets (and plain nodes) to find popups anywhere in the tree; a popup
+/// found here paints with its full subtree (nested popups inline) and the
+/// walk does not descend past it.
+void WidgetNode::paintPopupLayer(Node& node, const UIRect& parentRect, UIBatch& batch,
+                                 const float parentOpacity) {
+    const auto* nodeWidget = dynamic_cast<const WidgetNode*>(&node);
+    const bool parentArrangesChildren = nodeWidget != nullptr && nodeWidget->positionsChildren();
+
+    node.forEachChild(
+        [&](Node& child) {
+            if (auto* widget = dynamic_cast<WidgetNode*>(&child)) {
+                if (!parentArrangesChildren)
+                    widget->layout(parentRect);
+                if (widget->isPopupLayer()) {
+                    if (widget->visible) {
+                        widget->paintOpacity_ =
+                            parentOpacity * std::clamp(widget->opacity, 0.0f, 1.0f);
+                        widget->onPaint(batch);
+                        paintWidgetChildren(*widget, widget->rect, batch,
+                                            widget->paintOpacity_, /*popupLayer=*/true);
+                    }
+                    return; // subtree handled; nothing further to find inside
+                }
+                paintPopupLayer(*widget, widget->rect, batch, widget->paintOpacity_);
+            } else {
+                paintPopupLayer(child, parentRect, batch, parentOpacity);
             }
         },
         /*recursive=*/false);
