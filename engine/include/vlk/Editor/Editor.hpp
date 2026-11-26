@@ -57,10 +57,20 @@ enum class PlayState { Stopped, Playing, Paused };
 ///    (world-space manipulation converted back to local space).
 ///  - Undo/redo: transform edits (gizmo drags + inspector widgets) and node
 ///    deletions (serialized-subtree snapshots), Ctrl+Z/Ctrl+Y, history cap.
-///  - Scene files: Save Scene As... modal and New Scene (untitled.scene).
+///    Per-scene-tab since ED-3 (keyed by the tab's stable id; a tab's stack
+///    is dropped when its tree is suspended/rebuilt or the tab closes).
+///  - Scene files: Save Scene As... modal and New Scene (in-memory untitled
+///    tab; Save Scene As points it at a file).
 ///  - Play/Stop transport (ED-2): ▶ Play / ⏸ Pause / ⏹ Stop toolbar over the
 ///    viewport. Play captures the active scene into a snapshot; Stop rebuilds
 ///    the tree from it — play-session edits are discarded.
+///  - Scene tabs (ED-3): an ImGui TabBar at the top of the host window — one
+///    tab per open scene (unsaved dot, middle-click/X close with a
+///    Save / Don't Save / Cancel prompt). Only the ACTIVE tab's tree is
+///    attached to the engine root (simulated + rendered); switching suspends
+///    the previous tab (its state is serialized into the tab and its tree
+///    destroyed) and attaches the new one. Switching tabs while playing
+///    stops playback first.
 class VLK_API Editor {
 public:
     Editor();
@@ -118,6 +128,22 @@ public:
     /// applyPendingNodeDestruction() (the outgoing tree's GPU resources must
     /// outlive the frame being recorded). No-op when Stopped.
     void stop();
+
+    // -- Scene tabs (ED-3) -----------------------------------------------------
+    /// Queues activating the scene tab at `index` (applied at the frame
+    /// boundary): the previous active tab's tree is suspended (serialized
+    /// into the tab, then destroyed) and the target tab's tree is attached
+    /// + started. While playing, the stop restore is queued first — switching
+    /// tabs stops playback (applied before the switch). Selection and the
+    /// outgoing tab's undo stack do not survive the switch. No-op when the
+    /// tab is already active. Safe to call headless (no ImGui required).
+    void activateTab(int index);
+    /// Queues closing the tab at `index` at the frame boundary. A DIRTY tab
+    /// opens the Save / Don't Save / Cancel prompt instead (the modal or the
+    /// verification hook resolves it); closing the active tab while playing
+    /// stops playback first. Without an initialized editor (headless) a
+    /// dirty tab closes immediately (there is no prompt UI).
+    void requestCloseTab(int index);
 
     // -- Editor camera ---------------------------------------------------------
     /// The viewport's fly camera state. While on, the editor binds its own
@@ -191,6 +217,33 @@ private:
     /// stop, logs node world positions and quits from the semicolon-
     /// separated VLK_EDITOR_PLAY_DEBUG grammar (see the .cpp).
     void updatePlayDebugHook();
+
+    // -- Scene tabs (ED-3) -------------------------------------------------------
+    /// The scene tab bar at the top of the host window (one tab per open
+    /// scene; unsaved dot, middle-click/X close) + the unsaved-changes
+    /// prompt modal.
+    void drawSceneTabBar();
+    /// The Save / Don't Save / Cancel modal for the tab pending a close.
+    void drawClosePromptModal();
+    /// Resolves the pending unsaved-changes prompt: 0 = Save (write the
+    /// tab's scene, then close), 1 = Don't Save (close, discard), 2 =
+    /// Cancel (abort the close). Shared by the modal and the verification
+    /// hook.
+    void resolveClosePrompt(int choice);
+    /// Writes the tab's scene to its source path and clears the dirty flag.
+    void saveTabScene(int index);
+    /// Queued tab operations applied by applyPendingNodeDestruction().
+    void queueActivateTab(int index);
+    void queueCloseTab(int index);
+    void applyPendingTabOps();
+    /// Re-binds the renderer's camera when the bound node died with a tab
+    /// switch/close or a stop restore (it is dereferenced in beginFrame,
+    /// before the app's next per-frame re-bind).
+    void rebindDanglingCamera();
+    /// Verification hook (inert without the env var): drives tab create/
+    /// open/activate/close/dirty and quits from the semicolon-separated
+    /// VLK_EDITOR_TAB_DEBUG grammar (see the .cpp).
+    void updateTabDebugHook();
 
     void drawViewportPanel();
     void drawStatsPanel();

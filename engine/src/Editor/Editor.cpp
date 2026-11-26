@@ -108,6 +108,20 @@ uint32_t countNodes(const Node* root) {
     return count;
 }
 
+/// The ImGui tab-bar label: SceneTab::title() minus the dirty suffix (the
+/// tab bar draws its own unsaved dot via ImGuiTabItemFlags_UnsavedDocument,
+/// and the label string must stay STABLE — ImGui identifies tab items by
+/// their label hash).
+std::string tabBarLabel(const SceneTab& tab) {
+    std::string label = tab.title();
+    static constexpr std::string_view dirtySuffix = " ●";
+    if (tab.dirty && label.size() > dirtySuffix.size() &&
+        label.compare(label.size() - dirtySuffix.size(), dirtySuffix.size(),
+                      dirtySuffix) == 0)
+        label.resize(label.size() - dirtySuffix.size());
+    return label;
+}
+
 CameraNode* findCamera(Node* root) {
     if (root == nullptr)
         return nullptr;
@@ -293,10 +307,6 @@ struct Editor::Impl {
     /// Transport state (ED-2). The application loop steps physics + node
     /// updates only while this is Playing; rendering + editing always run.
     PlayState playState = PlayState::Stopped;
-    /// Pre-play snapshot of the active scene captured by play() and consumed
-    /// by the stop restore ({scenePath, rootType, tree}). Empty (null tree)
-    /// while Stopped.
-    PlaySnapshot playSnapshot;
     /// stop() queues the restore here; applyPendingNodeDestruction() applies
     /// it at the frame boundary (the outgoing tree's GPU resources must
     /// outlive the frame being recorded).
@@ -383,10 +393,10 @@ struct Editor::Impl {
     std::vector<PlayDebugStep> playDebugSteps;
 
     // -- Undo/redo ------------------------------------------------------------------
-    /// History entries; [0, historyCursor) are undoable, [historyCursor, end)
-    /// are redoable. Transform entries store before/after local transforms;
-    /// Delete entries store the serialized subtree + parent + child index so
-    /// undo can re-create the node (redo re-queues the deferred delete).
+    /// History entries; [0, cursor) are undoable, [cursor, end) are redoable.
+    /// Transform entries store before/after local transforms; Delete entries
+    /// store the serialized subtree + parent + child index so undo can
+    /// re-create the node (redo re-queues the deferred delete).
     struct HistoryEntry {
         enum class Kind { Transform, Delete };
         Kind kind = Kind::Transform;
@@ -399,8 +409,61 @@ struct Editor::Impl {
         size_t childIndex = 0;
         SerializeNode serialized;
     };
-    std::vector<HistoryEntry> history;
-    size_t historyCursor = 0;
+
+    /// Per-scene-tab undo stacks (ED-3), keyed by the tab's STABLE id (tab
+    /// indices shift when other tabs close). A tab's stack is DROPPED when
+    /// its tree is suspended (tab switch) or closed: entries hold raw node
+    /// pointers, and the suspend/resume cycle rebuilds the tree from its
+    /// serialized state — the same rule the play/stop restore applies.
+    struct TabUndo {
+        std::vector<HistoryEntry> history;
+        size_t cursor = 0;
+    };
+    std::unordered_map<uint64_t, TabUndo> tabUndo;
+
+    /// Per-scene-tab play sessions (ED-3): the pre-play snapshot play()
+    /// captured on the ACTIVE tab, consumed by the stop restore. Only the
+    /// active tab can hold a live session (switching tabs stops playback
+    /// first), but the storage is keyed by tab id so the structure is ready
+    /// for per-tab play state reuse. wasDirty restores the tab's unsaved
+    /// dot after the stop (play-session edits themselves are discarded).
+    struct PlaySession {
+        PlaySnapshot snapshot;
+        bool wasDirty = false;
+    };
+    std::unordered_map<uint64_t, PlaySession> playSessions;
+
+    // -- Scene tabs (ED-3) --------------------------------------------------------
+    /// Queued tab operations (tab-bar clicks / debug hook), applied at the
+    /// frame boundary — a switch or close destroys trees, which must never
+    /// happen mid-frame (GPU resources the command buffer references).
+    struct TabOp {
+        enum class Kind { Activate, Close };
+        Kind kind = Kind::Activate;
+        uint64_t tabId = 0; // stable tab id (indices shift on close)
+    };
+    std::vector<TabOp> pendingTabOps;
+    /// Tab awaiting the unsaved-changes answer (stable id), -1 when none.
+    /// The modal or the verification hook resolves it via resolveClosePrompt.
+    int64_t closePromptTabId = -1;
+    std::string closePromptTitle; // captured when the prompt opens
+    /// The tab bar's selected index last frame (click detection: only a
+    /// CHANGE of selection queues a switch — see drawSceneTabBar).
+    int lastUiSelectedTab = -1;
+
+    // -- Tab debug hook (ED-3 verification; inert without the env var) -----------
+    struct TabDebugStep {
+        enum class Kind { Wait, Create, Open, Activate, Close, Answer, MarkDirty, Tabs, Position, Quit };
+        Kind kind = Kind::Wait;
+        uint64_t frames = 0; // Wait: frames to hold
+        int64_t index = 0;   // Activate/Close: tab index; Answer: choice
+        std::string text;    // Create: name / Open: path / Position: node / Answer: verb
+    };
+    uint64_t tabDebugFrame = 0;
+    bool tabDebugParsed = false;
+    size_t tabDebugCursor = 0;
+    uint64_t tabDebugDueFrame = 0; // first editor frame the next step may run on
+    std::vector<TabDebugStep> tabDebugSteps;
 
     /// In-flight transform edit: opened at drag start / widget activation,
     /// committed into history when the interaction ends. One at a time.
@@ -443,14 +506,19 @@ struct Editor::Impl {
     std::vector<PendingOp> pendingOps;
 
     // -- Undo/redo (Editor.cpp) ------------------------------------------------------
+    /// The ACTIVE tab's undo stack (created on demand); null while no tab
+    /// is active (edits are dropped — nothing to attribute them to).
+    TabUndo* activeUndo();
+    /// Marks the ACTIVE tab unsaved (every edit path calls this).
+    void markActiveTabDirty();
     void pushHistory(HistoryEntry&& entry);
     void beginTransformEdit(Node* node);
     void beginTransformEdit(Node* node, const TransformState& before);
     void commitTransformEdit();
     void undo();
     void redo();
-    bool canUndo() const { return historyCursor > 0; }
-    bool canRedo() const { return historyCursor < history.size(); }
+    bool canUndo() const;
+    bool canRedo() const;
     void recreateDeletedNode(HistoryEntry& entry);
     void reDeleteNode(HistoryEntry& entry);
 
@@ -468,19 +536,57 @@ struct Editor::Impl {
 };
 
 // ---------------------------------------------------------------------------
-// Editor::Impl — undo/redo
+// Editor::Impl — undo/redo (per scene tab, ED-3)
 // ---------------------------------------------------------------------------
+
+/// The active tab's undo stack, created on demand (the tab id keys it).
+/// Null while no tab is active — edits without a tab are dropped.
+Editor::Impl::TabUndo* Editor::Impl::activeUndo() {
+    SceneManager& scenes = SceneManager::get();
+    const SceneTab* tab = scenes.activeTab();
+    if (!tab)
+        return nullptr;
+    return &tabUndo[tab->id];
+}
 
 /// Appends a committed entry at the cursor, discarding the redo tail and
 /// trimming the oldest entries beyond the history cap.
 void Editor::Impl::pushHistory(HistoryEntry&& entry) {
-    history.resize(historyCursor);
-    history.push_back(std::move(entry));
-    if (history.size() > kHistoryLimit) {
-        const size_t excess = history.size() - kHistoryLimit;
-        history.erase(history.begin(), history.begin() + static_cast<long>(excess));
+    TabUndo* undo = activeUndo();
+    if (!undo)
+        return;
+    undo->history.resize(undo->cursor);
+    undo->history.push_back(std::move(entry));
+    if (undo->history.size() > kHistoryLimit) {
+        const size_t excess = undo->history.size() - kHistoryLimit;
+        undo->history.erase(undo->history.begin(),
+                            undo->history.begin() + static_cast<long>(excess));
     }
-    historyCursor = history.size();
+    undo->cursor = undo->history.size();
+    markActiveTabDirty();
+}
+
+bool Editor::Impl::canUndo() const {
+    SceneManager& scenes = SceneManager::get();
+    const SceneTab* tab = scenes.activeTab();
+    if (!tab)
+        return false;
+    const auto it = tabUndo.find(tab->id);
+    return it != tabUndo.end() && it->second.cursor > 0;
+}
+
+bool Editor::Impl::canRedo() const {
+    SceneManager& scenes = SceneManager::get();
+    const SceneTab* tab = scenes.activeTab();
+    if (!tab)
+        return false;
+    const auto it = tabUndo.find(tab->id);
+    return it != tabUndo.end() && it->second.cursor < it->second.history.size();
+}
+
+void Editor::Impl::markActiveTabDirty() {
+    if (SceneTab* tab = SceneManager::get().activeTab())
+        tab->dirty = true;
 }
 
 /// Opens an in-flight edit snapshot with the node's current transform.
@@ -536,10 +642,13 @@ void Editor::Impl::commitTransformEdit() {
 }
 
 void Editor::Impl::undo() {
-    commitTransformEdit(); // an interrupted drag/widget edit is kept first
-    if (historyCursor == 0)
+    TabUndo* undo = activeUndo();
+    if (!undo)
         return;
-    HistoryEntry& entry = history[historyCursor - 1];
+    commitTransformEdit(); // an interrupted drag/widget edit is kept first
+    if (undo->cursor == 0)
+        return;
+    HistoryEntry& entry = undo->history[undo->cursor - 1];
     if (entry.kind == HistoryEntry::Kind::Transform) {
         auto* transform = dynamic_cast<TransformNode*>(entry.node);
         if (transform != nullptr && isNodeInTree(sceneRoot, transform)) {
@@ -549,14 +658,18 @@ void Editor::Impl::undo() {
     } else {
         recreateDeletedNode(entry);
     }
-    --historyCursor;
+    --undo->cursor;
+    markActiveTabDirty();
 }
 
 void Editor::Impl::redo() {
-    commitTransformEdit();
-    if (historyCursor >= history.size())
+    TabUndo* undo = activeUndo();
+    if (!undo)
         return;
-    HistoryEntry& entry = history[historyCursor];
+    commitTransformEdit();
+    if (undo->cursor >= undo->history.size())
+        return;
+    HistoryEntry& entry = undo->history[undo->cursor];
     if (entry.kind == HistoryEntry::Kind::Transform) {
         auto* transform = dynamic_cast<TransformNode*>(entry.node);
         if (transform != nullptr && isNodeInTree(sceneRoot, transform)) {
@@ -566,7 +679,8 @@ void Editor::Impl::redo() {
     } else {
         reDeleteNode(entry);
     }
-    ++historyCursor;
+    ++undo->cursor;
+    markActiveTabDirty();
 }
 
 /// Undo of a deletion: rebuilds the node from the serialized subtree via the
@@ -715,15 +829,20 @@ void Editor::shutdown() {
     impl.pendingOps.clear();
     impl.pendingStop = false;
     impl.playState = PlayState::Stopped;
-    impl.playSnapshot = PlaySnapshot{};
+    impl.playSessions.clear();
+    impl.tabUndo.clear();
+    impl.pendingTabOps.clear();
+    impl.closePromptTabId = -1;
+    impl.closePromptTitle.clear();
+    impl.lastUiSelectedTab = -1;
     impl.playDebugSteps.clear();
     impl.playDebugCursor = 0;
+    impl.tabDebugSteps.clear();
+    impl.tabDebugCursor = 0;
     impl.editPending = false;
     impl.editPendingNode = nullptr;
     impl.gizmoDragging = false;
     impl.editorCamera.reset();
-    impl.history.clear();
-    impl.historyCursor = 0;
 
     if (!impl.initialized)
         return;
@@ -798,19 +917,23 @@ void Editor::play() {
     // allowed for the whole session; everything it touches is discarded by
     // the restore, so the undo history is reset (its node pointers die with
     // the rebuilt tree).
+    SceneTab* tab = SceneManager::get().activeTab();
     Node* scene = SceneManager::get().currentScene();
-    if (scene == nullptr || impl.sceneRoot == nullptr) {
+    if (scene == nullptr || tab == nullptr || impl.sceneRoot == nullptr) {
         VLK_LOG_WARN("Editor: play ignored — no scene loaded");
         return;
     }
     impl.commitTransformEdit();
-    impl.history.clear();
-    impl.historyCursor = 0;
-    impl.playSnapshot = capturePlaySnapshot(*scene, SceneManager::get().currentScenePath());
+    impl.tabUndo.erase(tab->id);
+    Impl::PlaySession session;
+    session.snapshot = capturePlaySnapshot(*scene, SceneManager::get().currentScenePath());
+    session.wasDirty = tab->dirty;
+    const std::string rootType = session.snapshot.rootType;
+    impl.playSessions[tab->id] = std::move(session);
     impl.playState = PlayState::Playing;
-    VLK_LOG_INFO("Editor: play started — scene '{}' captured into the pre-play snapshot "
-                 "(root type '{}')",
-                 scene->name(), impl.playSnapshot.rootType);
+    VLK_LOG_INFO("Editor: play started — scene tab {} ('{}') captured into the pre-play "
+                 "snapshot (root type '{}')",
+                 SceneManager::get().activeIndex(), scene->name(), rootType);
 }
 
 void Editor::pause() {
@@ -852,6 +975,105 @@ void Editor::setQuitCallback(std::function<void()> callback) {
 }
 
 // ---------------------------------------------------------------------------
+// Editor — scene tabs (ED-3)
+// ---------------------------------------------------------------------------
+
+void Editor::activateTab(int index) {
+    Impl& impl = *impl_;
+    SceneTab* tab = SceneManager::get().tab(index);
+    if (!tab || index == SceneManager::get().activeIndex())
+        return;
+    // Switching tabs while playing stops playback FIRST (the stop restore
+    // is applied before the switch at the frame boundary — see
+    // applyPendingTabOps).
+    if (impl.playState != PlayState::Stopped)
+        stop();
+    queueActivateTab(index);
+}
+
+void Editor::requestCloseTab(int index) {
+    Impl& impl = *impl_;
+    SceneTab* tab = SceneManager::get().tab(index);
+    if (!tab)
+        return;
+
+    // Unsaved changes: prompt instead of closing (Save / Don't Save /
+    // Cancel). Headless (no editor UI) there is no prompt — close directly.
+    if (tab->dirty && impl.initialized) {
+        impl.closePromptTabId = static_cast<int64_t>(tab->id);
+        impl.closePromptTitle = tab->title();
+        // Host-window scope: the modal is begun in drawMainWindow (the same
+        // pattern as "Save Scene As").
+        ImGui::OpenPopup("Unsaved Scene");
+        VLK_LOG_INFO("Editor: close requested for unsaved scene tab {} ('{}') — "
+                     "prompting",
+                     index, impl.closePromptTitle);
+        return;
+    }
+    if (index == SceneManager::get().activeIndex() && impl.playState != PlayState::Stopped)
+        stop(); // closing the playing tab: stop first (same rule as switching)
+    queueCloseTab(index);
+}
+
+void Editor::queueActivateTab(int index) {
+    Impl& impl = *impl_;
+    if (const SceneTab* tab = SceneManager::get().tab(index))
+        impl.pendingTabOps.push_back({Impl::TabOp::Kind::Activate, tab->id});
+}
+
+void Editor::queueCloseTab(int index) {
+    Impl& impl = *impl_;
+    if (const SceneTab* tab = SceneManager::get().tab(index))
+        impl.pendingTabOps.push_back({Impl::TabOp::Kind::Close, tab->id});
+}
+
+/// Queued tab operations, applied at the frame boundary (never mid-frame —
+/// a switch/close destroys trees whose GPU resources the open command
+/// buffer references). Runs AFTER the stop restore so "switch while
+/// playing" restores the playing tab's state before suspending it.
+void Editor::applyPendingTabOps() {
+    Impl& impl = *impl_;
+    if (impl.pendingTabOps.empty())
+        return;
+    SceneManager& scenes = SceneManager::get();
+
+    for (const Impl::TabOp& op : impl.pendingTabOps) {
+        const int index = scenes.indexOfTabId(op.tabId);
+        if (index < 0)
+            continue; // the tab closed/went away meanwhile
+        if (op.kind == Impl::TabOp::Kind::Activate) {
+            const int current = scenes.activeIndex();
+            if (index == current)
+                continue;
+            // The outgoing tab's tree is suspended (destroyed and later
+            // rebuilt from its serialized state): its undo stack holds raw
+            // node pointers into it and is dropped, like the selection.
+            impl.gizmoDragging = false;
+            impl.commitTransformEdit();
+            impl.selected = nullptr;
+            impl.pendingOps.clear();
+            if (const SceneTab* outgoing = scenes.tab(current))
+                impl.tabUndo.erase(outgoing->id);
+            scenes.activateScene(index);
+        } else { // Close
+            const bool closingActive = index == scenes.activeIndex();
+            if (closingActive) {
+                impl.gizmoDragging = false;
+                impl.commitTransformEdit();
+                impl.selected = nullptr;
+                impl.pendingOps.clear();
+            }
+            impl.tabUndo.erase(op.tabId);
+            impl.playSessions.erase(op.tabId);
+            if (impl.closePromptTabId == static_cast<int64_t>(op.tabId))
+                impl.closePromptTabId = -1;
+            scenes.closeScene(index);
+        }
+    }
+    impl.pendingTabOps.clear();
+}
+
+// ---------------------------------------------------------------------------
 // Editor — deferred hierarchy operations
 // ---------------------------------------------------------------------------
 
@@ -862,8 +1084,14 @@ void Editor::applyPendingNodeDestruction() {
     // by now — the same reason the deletes below wait for this boundary.
     if (impl.pendingStop)
         applyStopRestore();
-    if (impl.pendingOps.empty())
+    // Queued tab switches/closes (ED-3) follow the stop restore: switching
+    // tabs while playing stops FIRST (the restore above ran), then the
+    // switch suspends the restored tab.
+    applyPendingTabOps();
+    if (impl.pendingOps.empty()) {
+        rebindDanglingCamera();
         return;
+    }
 
     for (const Impl::PendingOp& op : impl.pendingOps) {
         switch (op.kind) {
@@ -901,6 +1129,7 @@ void Editor::applyPendingNodeDestruction() {
 
                 VLK_LOG_INFO("Editor: deleted node '{}'", op.node->name());
                 op.node->destroyTree();
+                impl.markActiveTabDirty();
                 break;
             }
             case Impl::PendingOp::Kind::Reparent: {
@@ -917,12 +1146,32 @@ void Editor::applyPendingNodeDestruction() {
                     op.target->addChild(std::move(detached));
                     VLK_LOG_INFO("Editor: reparented '{}' under '{}'", op.node->name(),
                                  op.target->name());
+                    impl.markActiveTabDirty();
                 }
                 break;
             }
         }
     }
     impl.pendingOps.clear();
+    rebindDanglingCamera();
+}
+
+/// Re-binds the renderer's camera when the node it points at died with a
+/// tab switch/close, a stop restore or a scene change: the renderer keeps a
+/// raw camera pointer and DEREFERENCES it in beginFrame (camera UBO upload),
+/// which runs before the app's next per-frame re-bind.
+void Editor::rebindDanglingCamera() {
+    Impl& impl = *impl_;
+    if (!impl.renderer || !impl.sceneRoot)
+        return;
+    const CameraNode* bound = impl.renderer->activeCamera();
+    if (bound == nullptr || bound == impl.editorCamera.get())
+        return;
+    // The bound camera node died with a tab switch/close, a stop restore or
+    // a scene change: the renderer dereferences it in beginFrame (before the
+    // app's next per-frame re-bind), so re-bind within the live tree now.
+    if (!isNodeInTree(impl.sceneRoot, bound))
+        impl.renderer->setCamera(findCamera(impl.sceneRoot));
 }
 
 /// The Stop half of ED-2: destroys the live (possibly play-edited) scene
@@ -930,6 +1179,8 @@ void Editor::applyPendingNodeDestruction() {
 /// the stored type, load the serialized tree, re-attach under the engine
 /// root, resolve pending connections. Everything the play session touched
 /// (inspector edits, deletes, reparents) is discarded with the old tree.
+/// ED-3: the snapshot is the ACTIVE tab's per-tab session (play/stop is
+/// scoped to one tab; switching tabs stops playback first).
 void Editor::applyStopRestore() {
     Impl& impl = *impl_;
     impl.pendingStop = false;
@@ -943,28 +1194,47 @@ void Editor::applyStopRestore() {
     impl.commitTransformEdit();
     impl.selected = nullptr;
     impl.pendingOps.clear();
-    impl.history.clear();
-    impl.historyCursor = 0;
 
-    PlaySnapshot snapshot = std::move(impl.playSnapshot);
-    impl.playSnapshot = PlaySnapshot{};
+    SceneManager& scenes = SceneManager::get();
+    SceneTab* tab = scenes.activeTab();
+    if (tab)
+        impl.tabUndo.erase(tab->id); // node pointers die with the rebuilt tree
+
+    // Consume THIS tab's play session (kept per tab id — see Impl).
+    Impl::PlaySession session;
+    if (tab) {
+        if (const auto it = impl.playSessions.find(tab->id); it != impl.playSessions.end()) {
+            session = std::move(it->second);
+            impl.playSessions.erase(it);
+        }
+    }
     impl.playState = PlayState::Stopped;
 
-    std::shared_ptr<Node> restored = restorePlaySnapshot(snapshot);
+    if (session.snapshot.tree.isNull()) {
+        VLK_LOG_ERROR("Editor: stop without a pre-play snapshot — the live tree is kept");
+        return;
+    }
+
+    std::shared_ptr<Node> restored = restorePlaySnapshot(session.snapshot);
     if (!restored) {
         VLK_LOG_ERROR("Editor: stop could not rebuild the pre-play scene; "
                       "the live tree is kept");
         return;
     }
-    // SceneManager owns currentScene_: destroy + detach the old tree,
-    // attach/start the restored one, resolve its pending connections.
-    if (!SceneManager::get().adoptScene(restored, snapshot.scenePath)) {
+    // SceneManager owns the active tab's root: destroy + detach the old
+    // tree, attach/start the restored one, resolve its pending connections.
+    if (!scenes.adoptScene(restored, session.snapshot.scenePath)) {
         VLK_LOG_ERROR("Editor: stop could not attach the restored scene '{}'",
                       restored->name());
         return;
     }
-    VLK_LOG_INFO("Editor: stop — scene '{}' restored to the pre-play snapshot",
-                 restored->name());
+    // The pre-play unsaved state is restored with the tree (play-session
+    // edits were discarded, so the dirty flag returns to the play-time one).
+    // Re-fetch the tab: adoptScene may have grown the tab vector.
+    if (SceneTab* restoredTab = scenes.activeTab())
+        restoredTab->dirty = session.wasDirty;
+    VLK_LOG_INFO("Editor: stop — scene tab {} ('{}') restored to the pre-play snapshot",
+                 scenes.activeIndex(), restored->name());
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,6 +1331,12 @@ void Editor::drawMainWindow() {
     ImGui::Begin("Valkron Editor", nullptr, hostFlags);
     ImGui::PopStyleVar(3);
 
+    // ED-3 verification hook (inert without VLK_EDITOR_TAB_DEBUG): scripted
+    // tab create/open/activate/close/dirty. Runs inside the host window's
+    // scope — the close step opens the unsaved-changes popup, which must
+    // match the modal's scope below.
+    updateTabDebugHook();
+
     Node* scene = SceneManager::get().currentScene();
     const std::filesystem::path scenePath = SceneManager::get().currentScenePath();
     bool openSaveAs = false;
@@ -1106,6 +1382,11 @@ void Editor::drawMainWindow() {
         ImGui::EndMenuBar();
     }
 
+    // Scene tabs (ED-3): one tab per open scene at the top of the host
+    // window (above the dockspace). Click activates (queued to the frame
+    // boundary), X / middle-click closes (dirty tabs prompt first).
+    drawSceneTabBar();
+
     // "Save Scene As..." is opened here — in the host window's scope, outside
     // the menu bar/menu popup scopes (an OpenPopup issued inside the menu or
     // the menu bar dies with that popup stack and never reaches
@@ -1149,6 +1430,9 @@ void Editor::drawMainWindow() {
         ImGui::EndPopup();
     }
 
+    // Unsaved-changes prompt (ED-3): a dirty tab's close request lands here.
+    drawClosePromptModal();
+
     const ImGuiID dockspaceId = ImGui::GetID("ValkronEditorDockSpace");
     buildDefaultDockLayout(dockspaceId, viewport->WorkSize.x, viewport->WorkSize.y);
     ImGui::DockSpace(dockspaceId, ImVec2(0.0f, 0.0f), ImGuiDockNodeFlags_None);
@@ -1181,6 +1465,105 @@ void Editor::buildDefaultDockLayout(uint32_t dockspaceId, float width, float hei
 }
 
 // ---------------------------------------------------------------------------
+// Panels — scene tabs (ED-3)
+// ---------------------------------------------------------------------------
+
+/// The tab bar row at the top of the host window: one tab per open scene.
+/// Tab labels stay STABLE across frames (ImGui identifies tab items by their
+/// label hash — a label that changes with the dirty state would re-hash and
+/// scramble the bar); the unsaved dot is ImGui's built-in
+/// ImGuiTabItemFlags_UnsavedDocument marker (drawn, no glyph needed). X /
+/// middle-click set *p_open = false for one frame → the close is requested.
+void Editor::drawSceneTabBar() {
+    Impl& impl = *impl_;
+    SceneManager& scenes = SceneManager::get();
+    if (scenes.tabCount() == 0)
+        return;
+
+    int uiSelected = -1;
+    if (ImGui::BeginTabBar("SceneTabs", ImGuiTabBarFlags_None)) {
+        for (int index = 0; index < scenes.tabCount(); ++index) {
+            const SceneTab* tab = scenes.tab(index);
+            if (!tab)
+                continue;
+            // Stable label: title() minus the dirty suffix (the dot is the
+            // UnsavedDocument flag — the label string itself must never
+            // change; ImGui identifies tab items by their label hash).
+            const std::string label = tabBarLabel(*tab);
+            ImGuiTabItemFlags flags = ImGuiTabItemFlags_None;
+            if (tab->dirty)
+                flags |= ImGuiTabItemFlags_UnsavedDocument;
+            // Follow out-of-band activations (tests / verification hook /
+            // future code paths): ImGui's selection would otherwise stick
+            // to the last clicked tab and immediately switch back.
+            if (index == scenes.activeIndex())
+                flags |= ImGuiTabItemFlags_SetSelected;
+            // The X button / middle-click flip *p_open to false for one
+            // frame — the close is requested then (queued to the boundary).
+            // While the unsaved prompt is up the modal blocks further
+            // input, so no close can fire meanwhile.
+            bool open = true;
+            const bool selected =
+                ImGui::BeginTabItem(label.c_str(), &open, flags);
+            if (selected) {
+                uiSelected = index;
+                ImGui::EndTabItem();
+            }
+            if (!open)
+                requestCloseTab(index); // X button or middle-click
+        }
+        ImGui::EndTabBar();
+    }
+
+    // Click-to-activate: a switch intent is the SELECTED TAB CHANGING in the
+    // tab bar while differing from the SceneManager's active tab. (Comparing
+    // the raw selection against the active tab every frame is wrong: ImGui's
+    // selection lags a frame behind out-of-band activations — it would
+    // immediately switch back. SetSelected above re-aligns ImGui within a
+    // frame or two, and only a CHANGE of selection is a user click.)
+    if (uiSelected >= 0 && uiSelected != scenes.activeIndex() &&
+        uiSelected != impl.lastUiSelectedTab)
+        activateTab(uiSelected);
+    impl.lastUiSelectedTab = uiSelected;
+}
+
+/// Save / Don't Save / Cancel for the tab pending a close (opened by
+/// requestCloseTab on a dirty tab; shared with the verification hook via
+/// resolveClosePrompt).
+void Editor::drawClosePromptModal() {
+    Impl& impl = *impl_;
+    if (!ImGui::BeginPopupModal("Unsaved Scene", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+        return;
+
+    // Resolved elsewhere (the verification hook runs outside this popup's
+    // scope): drop the stale modal.
+    if (impl.closePromptTabId < 0) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    ImGui::Text("Scene '%s' has unsaved changes.", impl.closePromptTitle.c_str());
+    ImGui::Spacing();
+
+    if (ImGui::Button("Save", ImVec2(120.0f, 0.0f))) {
+        resolveClosePrompt(0);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Don't Save", ImVec2(120.0f, 0.0f))) {
+        resolveClosePrompt(1);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(120.0f, 0.0f))) {
+        resolveClosePrompt(2);
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
+// ---------------------------------------------------------------------------
 // Panels — scene I/O
 // ---------------------------------------------------------------------------
 
@@ -1200,38 +1583,66 @@ static SerializeNode serializeSceneDocument(Node& scene) {
 }
 
 void Editor::requestNewScene() {
-    const std::filesystem::path scenePath = fs::Paths::assetPath("scenes/untitled.scene");
-    if (!fs::fileExists(scenePath.string())) {
-        // Minimal default scene: a plain TransformNode root named "untitled",
-        // serialized through the same path as Save Scene so the loader's
-        // expectations are guaranteed to match.
-        auto root = std::make_shared<TransformNode>("untitled");
-        const SerializeNode document = serializeSceneDocument(*root);
-        if (!fs::writeFileText(scenePath.string(), JsonSerializer::toJson(document, 2))) {
-            VLK_LOG_ERROR("Editor: failed to create the default scene '{}'",
-                          scenePath.string());
-            return;
-        }
-        VLK_LOG_INFO("Editor: created default scene '{}'", scenePath.string());
+    // ED-3: New Scene is an in-memory untitled tab (createScene); Save Scene
+    // As points it at a file. No disk write until the first save.
+    SceneManager& scenes = SceneManager::get();
+    const int index = scenes.createScene("TransformNode", "untitled");
+    if (index < 0)
+        return;
+    if (scenes.activeIndex() != index)
+        activateTab(index);
+    VLK_LOG_INFO("Editor: new scene created as tab {}", index);
+}
+
+void Editor::saveTabScene(int index) {
+    SceneManager& scenes = SceneManager::get();
+    SceneTab* tab = scenes.tab(index);
+    Node* scene = tab ? tab->root.get() : nullptr;
+    if (scene == nullptr || tab->path.empty())
+        return;
+
+    if (fs::writeFileText(tab->path.string(),
+                          JsonSerializer::toJson(serializeSceneDocument(*scene), 2))) {
+        tab->dirty = false;
+        VLK_LOG_INFO("Editor: scene saved to '{}'", tab->path.string());
+    } else {
+        VLK_LOG_ERROR("Editor: failed to write scene file '{}'", tab->path.string());
     }
-    // Deferred: the scene switch applies at the frame boundary (never while
-    // nodes/meshes are being recorded into the open command buffer).
-    SceneManager::get().changeScene(scenePath);
-    VLK_LOG_INFO("Editor: new scene requested ({})", scenePath.string());
+}
+
+/// Resolves the unsaved-changes prompt: Save (write, then close),
+/// Don't Save (close, discard), Cancel (abort).
+void Editor::resolveClosePrompt(int choice) {
+    Impl& impl = *impl_;
+    if (impl.closePromptTabId < 0)
+        return;
+
+    const uint64_t tabId = static_cast<uint64_t>(impl.closePromptTabId);
+    const int index = SceneManager::get().indexOfTabId(tabId);
+    const std::string title = std::move(impl.closePromptTitle);
+    impl.closePromptTitle.clear();
+    impl.closePromptTabId = -1;
+    if (index < 0)
+        return;
+
+    switch (choice) {
+        case 0: // Save
+            saveTabScene(index);
+            queueCloseTab(index);
+            VLK_LOG_INFO("Editor: prompt for '{}': saved, closing tab {}", title, index);
+            break;
+        case 1: // Don't Save
+            queueCloseTab(index);
+            VLK_LOG_INFO("Editor: prompt for '{}': discarded, closing tab {}", title, index);
+            break;
+        default: // Cancel
+            VLK_LOG_INFO("Editor: prompt for '{}': cancelled", title);
+            break;
+    }
 }
 
 void Editor::saveCurrentScene() {
-    SceneManager& scenes = SceneManager::get();
-    Node* scene = scenes.currentScene();
-    const std::filesystem::path path = scenes.currentScenePath();
-    if (scene == nullptr || path.empty())
-        return;
-
-    if (fs::writeFileText(path.string(),
-                          JsonSerializer::toJson(serializeSceneDocument(*scene), 2)))
-        VLK_LOG_INFO("Editor: scene saved to '{}'", path.string());
-    else
-        VLK_LOG_ERROR("Editor: failed to write scene file '{}'", path.string());
+    saveTabScene(SceneManager::get().activeIndex());
 }
 
 /// Save Scene As: writes the current scene's serialized tree to an
@@ -1257,6 +1668,8 @@ void Editor::saveSceneAs(std::string_view relativePath) {
     if (fs::writeFileText(path.string(),
                           JsonSerializer::toJson(serializeSceneDocument(*scene), 2))) {
         SceneManager::get().setCurrentScenePath(path);
+        if (SceneTab* tab = SceneManager::get().activeTab())
+            tab->dirty = false; // saved state on disk
         VLK_LOG_INFO("Editor: scene saved to '{}'", path.string());
     } else {
         VLK_LOG_ERROR("Editor: failed to write scene file '{}'", path.string());
@@ -1378,6 +1791,7 @@ void Editor::addChild(Node* parent, const std::string& typeName) {
     parent->addChild(std::move(child));
     VLK_LOG_INFO("Editor: added '{}' under '{}'", typeName, parent->name());
     impl_->selected = parent->children().back().get();
+    impl_->markActiveTabDirty();
 }
 
 // ---------------------------------------------------------------------------
@@ -1456,6 +1870,7 @@ void Editor::drawInspectorPanel() {
         node->vlkSerialize(loader);
         if (dynamic_cast<RigidBodyNode*>(node) != nullptr)
             impl.physicsEditPending = true;
+        impl.markActiveTabDirty(); // inspector edit / property apply
     }
 
     // A transform widget's drag just ended: the round-trip above has already
@@ -2311,6 +2726,193 @@ void Editor::updatePlayDebugHook() {
     }
 }
 
+/// Verification hook for ED-3 scene tabs (sibling of the play hook): with
+/// VLK_EDITOR_TAB_DEBUG set, the editor drives tab operations on a fixed
+/// script — sandbox runs can prove the tab model without input automation.
+/// Value: semicolon-separated steps, run in order —
+///     "create[:NAME]"  createScene() — in-memory untitled tab; a
+///                      CameraNode named "camera" plus a marker child are
+///                      added (debug-only) so the app's per-frame camera
+///                      re-bind and the position log have a target
+///     "open:PATH"      openScene() with an ASSET-RELATIVE scene path
+///     "activate:N"     activateTab(N) — the real queued switch path
+///     "close:N"        requestCloseTab(N) — a dirty tab opens the prompt
+///     "answer:save|dont|cancel"  resolve the pending unsaved prompt
+///     "markdirty"      markDirty(activeIndex()) (simulates an edit)
+///     "tabs"           log every tab (index, id, title, dirty, tree state)
+///     "pos:NAME"       log the named node's world position (active tree)
+///     "wait:N"         gate the following steps for N editor frames
+///     "quit"           invoke the editor quit callback (graceful shutdown)
+/// Example: "tabs;create:second-scene;wait:30;activate:1;wait:30;tabs;
+/// markdirty;wait:5;tabs;activate:0;wait:30;pos:tab-marker;quit".
+/// Inert without the env var.
+void Editor::updateTabDebugHook() {
+    Impl& impl = *impl_;
+    const uint64_t frame = ++impl.tabDebugFrame;
+
+    if (!impl.tabDebugParsed) {
+        impl.tabDebugParsed = true;
+        if (const char* spec = std::getenv("VLK_EDITOR_TAB_DEBUG")) {
+            std::string_view rest = spec;
+            bool allParsed = true;
+            while (allParsed && !rest.empty()) {
+                const size_t separator = rest.find(';');
+                const std::string_view item = rest.substr(
+                    0, separator == std::string_view::npos ? rest.size() : separator);
+                rest = separator == std::string_view::npos
+                    ? std::string_view{}
+                    : rest.substr(separator + 1);
+                auto push = [&](Impl::TabDebugStep::Kind kind, std::string text = {},
+                                int64_t index = 0) {
+                    Impl::TabDebugStep step;
+                    step.kind = kind;
+                    step.text = std::move(text);
+                    step.index = index;
+                    impl.tabDebugSteps.push_back(std::move(step));
+                };
+                if (item == "quit") {
+                    push(Impl::TabDebugStep::Kind::Quit);
+                } else if (item == "markdirty") {
+                    push(Impl::TabDebugStep::Kind::MarkDirty);
+                } else if (item == "tabs") {
+                    push(Impl::TabDebugStep::Kind::Tabs);
+                } else if (item.rfind("create", 0) == 0 &&
+                           (item.size() == 6 || item[6] == ':')) {
+                    push(Impl::TabDebugStep::Kind::Create,
+                         item.size() > 7 ? std::string(item.substr(7)) : "second-scene");
+                } else if (item.rfind("open:", 0) == 0) {
+                    push(Impl::TabDebugStep::Kind::Open, std::string(item.substr(5)));
+                } else if (item.rfind("activate:", 0) == 0) {
+                    push(Impl::TabDebugStep::Kind::Activate, {},
+                         std::atoll(std::string(item.substr(9)).c_str()));
+                } else if (item.rfind("close:", 0) == 0) {
+                    push(Impl::TabDebugStep::Kind::Close, {},
+                         std::atoll(std::string(item.substr(6)).c_str()));
+                } else if (item.rfind("answer:", 0) == 0) {
+                    const std::string verb = std::string(item.substr(7));
+                    const int64_t choice = verb == "save"  ? 0
+                        : verb == "dont"                  ? 1
+                                                          : 2;
+                    push(Impl::TabDebugStep::Kind::Answer, verb, choice);
+                } else if (item.rfind("wait:", 0) == 0) {
+                    Impl::TabDebugStep step;
+                    step.kind = Impl::TabDebugStep::Kind::Wait;
+                    step.frames = std::strtoull(std::string(item.substr(5)).c_str(),
+                                                nullptr, 10);
+                    impl.tabDebugSteps.push_back(std::move(step));
+                } else if (item.rfind("pos:", 0) == 0) {
+                    push(Impl::TabDebugStep::Kind::Position, std::string(item.substr(4)));
+                } else {
+                    allParsed = false;
+                }
+            }
+            if (allParsed && !impl.tabDebugSteps.empty()) {
+                VLK_LOG_INFO("Editor: tab-debug script armed ({} steps)",
+                             impl.tabDebugSteps.size());
+            } else {
+                VLK_LOG_WARN("Editor: VLK_EDITOR_TAB_DEBUG='{}' not understood (expected "
+                             "'create[:NAME]'/'open:PATH'/'activate:N'/'close:N'/"
+                             "'answer:save|dont|cancel'/'markdirty'/'tabs'/'pos:NAME'/"
+                             "'wait:N'/'quit', semicolon-separated)",
+                             spec);
+                impl.tabDebugSteps.clear();
+            }
+        }
+    }
+
+    SceneManager& scenes = SceneManager::get();
+    while (impl.tabDebugCursor < impl.tabDebugSteps.size() &&
+           frame >= impl.tabDebugDueFrame) {
+        const Impl::TabDebugStep& step = impl.tabDebugSteps[impl.tabDebugCursor];
+        switch (step.kind) {
+            case Impl::TabDebugStep::Kind::Wait:
+                impl.tabDebugDueFrame = frame + step.frames;
+                break;
+            case Impl::TabDebugStep::Kind::Create: {
+                const int index = scenes.createScene("TransformNode", step.text);
+                VLK_LOG_INFO("Editor: tab-debug create '{}' -> tab {}", step.text, index);
+                if (index >= 0 && scenes.tab(index)) {
+                    // Debug-only dressing: a camera (the app re-binds
+                    // "camera" per frame — proves the re-bind per tab) and a
+                    // distinctly-positioned marker (pos: evidence).
+                    Node* root = scenes.tab(index)->root.get();
+                    if (root->findChild("camera", true) == nullptr) {
+                        auto camera = std::make_shared<CameraNode>("camera");
+                        camera->setPosition({4.0f, 3.0f, 8.0f});
+                        root->addChild(camera);
+                    }
+                    auto marker = std::make_shared<TransformNode>("tab-marker");
+                    marker->setPosition({2.0f, 1.0f, 0.0f});
+                    root->addChild(marker);
+                }
+                break;
+            }
+            case Impl::TabDebugStep::Kind::Open: {
+                const std::filesystem::path path = fs::Paths::assetPath(step.text);
+                const int index = scenes.openScene(path);
+                VLK_LOG_INFO("Editor: tab-debug open '{}' -> tab {}", step.text, index);
+                break;
+            }
+            case Impl::TabDebugStep::Kind::Activate:
+                VLK_LOG_INFO("Editor: tab-debug -> activate tab {}", step.index);
+                activateTab(static_cast<int>(step.index));
+                break;
+            case Impl::TabDebugStep::Kind::Close:
+                VLK_LOG_INFO("Editor: tab-debug -> close tab {}", step.index);
+                requestCloseTab(static_cast<int>(step.index));
+                break;
+            case Impl::TabDebugStep::Kind::Answer:
+                VLK_LOG_INFO("Editor: tab-debug -> answer '{}'", step.text);
+                resolveClosePrompt(static_cast<int>(step.index));
+                break;
+            case Impl::TabDebugStep::Kind::MarkDirty:
+                VLK_LOG_INFO("Editor: tab-debug -> mark tab dirty (active index {})",
+                             scenes.activeIndex());
+                scenes.markDirty(scenes.activeIndex());
+                break;
+            case Impl::TabDebugStep::Kind::Tabs:
+                VLK_LOG_INFO("Editor: tab-debug tab list ({} open, active {}):",
+                             scenes.tabCount(), scenes.activeIndex());
+                for (int index = 0; index < scenes.tabCount(); ++index) {
+                    const SceneTab* tab = scenes.tab(index);
+                    VLK_LOG_INFO("Editor: tab-debug   tab {}: id={} title='{}' dirty={} "
+                                 "tree={}",
+                                 index, tab->id, tab->title(), tab->dirty,
+                                 tab->root ? std::format("attached root '{}' ({} nodes)",
+                                                         tab->root->name(),
+                                                         countNodes(tab->root.get()))
+                                           : std::string("suspended (serialized state)"));
+                }
+                break;
+            case Impl::TabDebugStep::Kind::Position: {
+                Node* target = impl.sceneRoot != nullptr
+                    ? impl.sceneRoot->findChild(step.text, /*recursive=*/true)
+                    : nullptr;
+                if (auto* transform = dynamic_cast<TransformNode*>(target)) {
+                    const glm::vec3 position = transform->worldPosition();
+                    VLK_LOG_INFO("Editor: tab-debug pos '{}' = ({:.4f}, {:.4f}, {:.4f}) "
+                                 "(active tab {})",
+                                 step.text, position.x, position.y, position.z,
+                                 scenes.activeIndex());
+                } else {
+                    VLK_LOG_WARN("Editor: tab-debug pos '{}': node not found in the "
+                                 "attached tree (active tab {})",
+                                 step.text, scenes.activeIndex());
+                }
+                break;
+            }
+            case Impl::TabDebugStep::Kind::Quit:
+                VLK_LOG_INFO("Editor: tab-debug quit");
+                if (impl.quitCallback)
+                    impl.quitCallback();
+                else
+                    VLK_LOG_WARN("Editor: tab-debug quit without a quit callback");
+                break;
+        }
+        ++impl.tabDebugCursor;
+    }
+}
+
 void Editor::drawViewportPanel() {
     Impl& impl = *impl_;
 
@@ -2413,10 +3015,12 @@ void Editor::drawStatsPanel() {
                                                                      : "stopped";
     ImGui::Text("Simulation: %s", playStateName);
 
-    const std::filesystem::path scenePath = SceneManager::get().currentScenePath();
-    const std::string sceneName = scenePath.empty() ? std::string("(none)")
-                                                    : scenePath.filename().string();
+    const SceneManager& scenes = SceneManager::get();
+    const SceneTab* tab = scenes.activeTab();
+    const std::string sceneName = tab ? tab->title() : std::string("(none)");
     ImGui::TextDisabled("Scene: %s", sceneName.c_str());
+    if (scenes.tabCount() > 0)
+        ImGui::TextDisabled("Tabs: %d (active %d)", scenes.tabCount(), scenes.activeIndex());
     ImGui::End();
 }
 
