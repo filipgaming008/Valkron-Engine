@@ -23,9 +23,28 @@ Milestones:
 - [x] 8a. Signal graph: node signals/slots, connections serialized in scenes
 - [x] 8b. Docs refresh + sample polish
 - [x] B. Editor shell: ImGui docking, hierarchy, serializer inspector, save/load, play/pause
-- [ ] C. Gizmos + viewport preview + undo foundations (in flight)
-- [ ] D. Text + quad rendering for game UI widgets (in flight)
+- [x] B2. Lua scripting: ScriptHost, LuaScript nodes, error isolation, physics/signal bindings
+- [x] C. Gizmos + viewport preview + editor fly camera + undo/redo + save-as
+- [x] D. Text + quad rendering for game UI widgets (Label + widget painting)
 - [x] A0. Cross-platform hardening: VALKRON_STATIC, MSVC conformance, CI matrix (linux+windows+asan)
+- [x] ARCH. Modernization: EngineContext, renderer internals split, EngineSystem contract, lint/format
+- [x] ED-1..5. Editor maturation: viewport picking, gizmo alignment, play/stop snapshots,
+      scene tabs, asset browser + script editing, `.vproj` projects
+- [x] ED-6..9. Second wave: scene-node demo geometry, physics play-sync, browser/tab/camera fixes,
+      script tabs in viewport, Game window (multi-view renderer), hot-swappable editor icons
+
+## Roadmaps
+
+Dispatchable milestone specs (each file is self-contained for agent dispatch):
+
+- [`docs/roadmap-ui.md`](docs/roadmap-ui.md) — UI-1…UI-5: the in-game widget
+  system (layout containers, theming, visual richness, TextInput, menus)
+- [`docs/roadmap-editor.md`](docs/roadmap-editor.md) — ED-1…ED-9 (complete)
+  + the second-wave fix specs
+- [`docs/roadmap-world.md`](docs/roadmap-world.md) — the forward pipeline:
+  World & gameplay (ED-10…14), graphics modernization (ED-15…20), runtime
+  systems (W-1…7), frameworks & shipping (C-1…8), and the finale — replacing
+  ImGui with the engine's own dockable editor UI (D-1…5)
 
 ## Layout
 
