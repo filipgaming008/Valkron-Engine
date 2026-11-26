@@ -22,6 +22,7 @@ add_executable(ValkronTests
     LuaTests.cpp
     UITextTests.cpp
     Ed1Tests.cpp
+    Ed2Tests.cpp
 )
 target_compile_features(ValkronTests PRIVATE cxx_std_23)
 target_link_libraries(ValkronTests PRIVATE Valkron::Valkron gtest_main)

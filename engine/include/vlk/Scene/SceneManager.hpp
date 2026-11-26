@@ -62,6 +62,15 @@ public:
         currentScenePath_ = fs::normalized(path.string());
     }
 
+    /// Installs an already-built node tree as the current scene (the editor's
+    /// play/stop restore path — the tree is rebuilt from the pre-play
+    /// snapshot, not from disk). Destroys the previous scene, attaches and
+    /// starts `scene` under the root, and resolves its pending connections.
+    /// False when not initialized or the tree is null. An empty `path` marks
+    /// the adopted scene untitled.
+    bool adoptScene(std::shared_ptr<Node> scene,
+                    const std::filesystem::path& path = {});
+
 private:
     SceneManager() = default;
 

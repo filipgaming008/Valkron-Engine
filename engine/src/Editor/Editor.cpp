@@ -3,6 +3,7 @@
 #include "vlk/Core/Assert.hpp"
 #include "vlk/Core/FileSystem.hpp"
 #include "vlk/Core/Log.hpp"
+#include "vlk/Editor/PlaySnapshot.hpp"
 #include "vlk/Editor/ViewportPicking.hpp"
 #include "vlk/Node/Node.hpp"
 #include "vlk/Node/NodeTypeRegistry.hpp"
@@ -289,7 +290,17 @@ struct Editor::Impl {
     Node* selected = nullptr;
 
     // -- Simulation ------------------------------------------------------------
-    bool playing = true;
+    /// Transport state (ED-2). The application loop steps physics + node
+    /// updates only while this is Playing; rendering + editing always run.
+    PlayState playState = PlayState::Stopped;
+    /// Pre-play snapshot of the active scene captured by play() and consumed
+    /// by the stop restore ({scenePath, rootType, tree}). Empty (null tree)
+    /// while Stopped.
+    PlaySnapshot playSnapshot;
+    /// stop() queues the restore here; applyPendingNodeDestruction() applies
+    /// it at the frame boundary (the outgoing tree's GPU resources must
+    /// outlive the frame being recorded).
+    bool pendingStop = false;
     std::function<void()> quitCallback;
 
     // -- Editor camera (milestone C) ---------------------------------------------
@@ -357,6 +368,19 @@ struct Editor::Impl {
         uint64_t startFrame = 0; // editor frame the click's press fires on
     };
     std::vector<PickDebugClick> pickDebugClicks;
+
+    // -- Play/stop debug hook (ED-2 verification; inert without the env var) ---
+    struct PlayDebugStep {
+        enum class Kind { Wait, Play, Pause, Stop, Position, Quit };
+        Kind kind = Kind::Wait;
+        uint64_t frames = 0; // Wait: frames to hold
+        std::string node;    // Position: node name (recursive lookup)
+    };
+    uint64_t playDebugFrame = 0;
+    bool playDebugParsed = false;
+    size_t playDebugCursor = 0;
+    uint64_t playDebugDueFrame = 0; // first editor frame the next step may run on
+    std::vector<PlayDebugStep> playDebugSteps;
 
     // -- Undo/redo ------------------------------------------------------------------
     /// History entries; [0, historyCursor) are undoable, [historyCursor, end)
@@ -689,6 +713,11 @@ void Editor::shutdown() {
     impl.selected = nullptr;
     impl.sceneRoot = nullptr;
     impl.pendingOps.clear();
+    impl.pendingStop = false;
+    impl.playState = PlayState::Stopped;
+    impl.playSnapshot = PlaySnapshot{};
+    impl.playDebugSteps.clear();
+    impl.playDebugCursor = 0;
     impl.editPending = false;
     impl.editPendingNode = nullptr;
     impl.gizmoDragging = false;
@@ -750,9 +779,56 @@ bool Editor::wantsMouse() const {
     return impl_->initialized && ImGui::GetIO().WantCaptureMouse;
 }
 
-bool Editor::playing() const { return impl_->playing; }
+PlayState Editor::playState() const { return impl_->playState; }
 
-void Editor::setPlaying(bool playing) { impl_->playing = playing; }
+void Editor::play() {
+    Impl& impl = *impl_;
+    if (impl.playState == PlayState::Playing)
+        return; // Play while playing: no-op
+    if (impl.playState == PlayState::Paused) {
+        // Resume: the application's accumulator reset means the simulation
+        // continues from the frozen state at a fresh fixed step.
+        impl.playState = PlayState::Playing;
+        VLK_LOG_INFO("Editor: play resumed");
+        return;
+    }
+
+    // Stopped -> Playing: capture the active scene (its state RIGHT NOW —
+    // including unsaved edits — is what Stop will restore). Editing stays
+    // allowed for the whole session; everything it touches is discarded by
+    // the restore, so the undo history is reset (its node pointers die with
+    // the rebuilt tree).
+    Node* scene = SceneManager::get().currentScene();
+    if (scene == nullptr || impl.sceneRoot == nullptr) {
+        VLK_LOG_WARN("Editor: play ignored — no scene loaded");
+        return;
+    }
+    impl.commitTransformEdit();
+    impl.history.clear();
+    impl.historyCursor = 0;
+    impl.playSnapshot = capturePlaySnapshot(*scene, SceneManager::get().currentScenePath());
+    impl.playState = PlayState::Playing;
+    VLK_LOG_INFO("Editor: play started — scene '{}' captured into the pre-play snapshot "
+                 "(root type '{}')",
+                 scene->name(), impl.playSnapshot.rootType);
+}
+
+void Editor::pause() {
+    Impl& impl = *impl_;
+    if (impl.playState != PlayState::Playing)
+        return; // Pause outside a play session: no-op
+    impl.playState = PlayState::Paused;
+    VLK_LOG_INFO("Editor: pause — simulation frozen (rendering + editing continue)");
+}
+
+void Editor::stop() {
+    Impl& impl = *impl_;
+    if (impl.playState == PlayState::Stopped)
+        return; // Stop while stopped: no-op
+    // The restore destroys the live tree — applied at the frame boundary
+    // (see applyPendingNodeDestruction), like the deferred deletes.
+    impl.pendingStop = true;
+}
 
 bool Editor::useEditorCamera() const { return impl_->useEditorCamera; }
 
@@ -781,6 +857,11 @@ void Editor::setQuitCallback(std::function<void()> callback) {
 
 void Editor::applyPendingNodeDestruction() {
     Impl& impl = *impl_;
+    // A queued Stop (ED-2) restores the pre-play snapshot here: the frame
+    // that recorded GPU references to the outgoing tree is fully submitted
+    // by now — the same reason the deletes below wait for this boundary.
+    if (impl.pendingStop)
+        applyStopRestore();
     if (impl.pendingOps.empty())
         return;
 
@@ -844,6 +925,48 @@ void Editor::applyPendingNodeDestruction() {
     impl.pendingOps.clear();
 }
 
+/// The Stop half of ED-2: destroys the live (possibly play-edited) scene
+/// tree and rebuilds it from the pre-play snapshot — registry-create root by
+/// the stored type, load the serialized tree, re-attach under the engine
+/// root, resolve pending connections. Everything the play session touched
+/// (inspector edits, deletes, reparents) is discarded with the old tree.
+void Editor::applyStopRestore() {
+    Impl& impl = *impl_;
+    impl.pendingStop = false;
+    if (impl.playState == PlayState::Stopped)
+        return;
+
+    // Editor state referencing the dying tree goes first: undo entries and
+    // pending ops hold raw node pointers, and the restore creates NEW nodes
+    // (the same staleness a scene switch causes, plus the freed tree).
+    impl.gizmoDragging = false;
+    impl.commitTransformEdit();
+    impl.selected = nullptr;
+    impl.pendingOps.clear();
+    impl.history.clear();
+    impl.historyCursor = 0;
+
+    PlaySnapshot snapshot = std::move(impl.playSnapshot);
+    impl.playSnapshot = PlaySnapshot{};
+    impl.playState = PlayState::Stopped;
+
+    std::shared_ptr<Node> restored = restorePlaySnapshot(snapshot);
+    if (!restored) {
+        VLK_LOG_ERROR("Editor: stop could not rebuild the pre-play scene; "
+                      "the live tree is kept");
+        return;
+    }
+    // SceneManager owns currentScene_: destroy + detach the old tree,
+    // attach/start the restored one, resolve its pending connections.
+    if (!SceneManager::get().adoptScene(restored, snapshot.scenePath)) {
+        VLK_LOG_ERROR("Editor: stop could not attach the restored scene '{}'",
+                      restored->name());
+        return;
+    }
+    VLK_LOG_INFO("Editor: stop — scene '{}' restored to the pre-play snapshot",
+                 restored->name());
+}
+
 // ---------------------------------------------------------------------------
 // Editor — per-frame render
 // ---------------------------------------------------------------------------
@@ -879,6 +1002,11 @@ void Editor::render(CommandBuffer* cmd) {
     }
 
     impl.nodeCount = countNodes(impl.sceneRoot);
+
+    // ED-2 verification hook (inert without VLK_EDITOR_PLAY_DEBUG): runs the
+    // scripted transport before the panels draw, so state changes land the
+    // same frame.
+    updatePlayDebugHook();
 
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplGlfw_NewFrame();
@@ -975,10 +1103,6 @@ void Editor::drawMainWindow() {
                 ImGui::OpenPopup("About Valkron");
             ImGui::EndMenu();
         }
-        // Play controls: the application loop consults playing() before its
-        // physics/update ticks (rendering continues either way).
-        ImGui::SameLine(ImGui::GetWindowWidth() - 110.0f);
-        ImGui::Checkbox("Playing", &impl.playing);
         ImGui::EndMenuBar();
     }
 
@@ -1469,6 +1593,55 @@ void Editor::restartRigidBody(Node* node) {
     if (detached) {
         parent->addChild(std::move(detached));
         VLK_LOG_INFO("Editor: restarted body '{}' to apply edited fields", body->name());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panels — play/stop transport (ED-2)
+// ---------------------------------------------------------------------------
+
+/// The transport toolbar row (top of the Viewport panel): Play/Pause toggle
+/// + Stop + the state label. Plain-text labels: the default ImGui font has
+/// no transport glyphs (▶/⏸/⏹ would render as tofu).
+///
+/// Structural-ops policy (spec choice): editing stays fully allowed during a
+/// play session — inspector edits, deletes and reparents all affect the live
+/// run and are DISCARDED when Stop restores the pre-play snapshot. The hint
+/// below tells the user; nothing is disabled.
+void Editor::drawPlayToolbar() {
+    Impl& impl = *impl_;
+
+    const bool playing = impl.playState == PlayState::Playing;
+    if (ImGui::Button(playing ? "Pause" : "Play")) {
+        if (playing)
+            pause();
+        else
+            play();
+    }
+    ImGui::SameLine();
+    // Stop outside a play session is a no-op — the button is disabled there.
+    ImGui::BeginDisabled(impl.playState == PlayState::Stopped);
+    if (ImGui::Button("Stop"))
+        stop();
+    ImGui::EndDisabled();
+
+    ImGui::SameLine();
+    switch (impl.playState) {
+        case PlayState::Stopped: {
+            const bool noScene = SceneManager::get().currentScene() == nullptr;
+            ImGui::TextDisabled(noScene ? "Stopped (no scene)" : "Stopped");
+            break;
+        }
+        case PlayState::Playing:
+            ImGui::Text("Playing");
+            ImGui::SameLine();
+            ImGui::TextDisabled("(edits affect the live run — discarded on Stop)");
+            break;
+        case PlayState::Paused:
+            ImGui::Text("Paused");
+            ImGui::SameLine();
+            ImGui::TextDisabled("(simulation frozen — edits discarded on Stop)");
+            break;
     }
 }
 
@@ -2030,6 +2203,114 @@ void Editor::resolveViewportPick(const float screenPos[2], bool keepOnMiss) {
     impl.selected = nullptr;
 }
 
+/// Verification hook for the ED-2 transport: with VLK_EDITOR_PLAY_DEBUG set,
+/// the editor drives play/pause/stop + position logging on a fixed script —
+/// sandbox runs can prove the snapshot semantics without input automation.
+/// Value: semicolon-separated steps, run in order —
+///     "play"      Editor::play() (start or resume)
+///     "pause"     Editor::pause()
+///     "stop"      Editor::stop() (queued; applied at the frame boundary)
+///     "wait:N"    gate the following steps for N editor frames
+///     "pos:NAME"  log the named node's world position (recursive lookup)
+///     "quit"      invoke the editor quit callback (graceful shutdown path)
+/// Example: "wait:120;pos:crate;play;wait:90;pause;stop;quit".
+/// Inert without the env var (sibling of VLK_EDITOR_PICK_DEBUG).
+void Editor::updatePlayDebugHook() {
+    Impl& impl = *impl_;
+    const uint64_t frame = ++impl.playDebugFrame;
+
+    if (!impl.playDebugParsed) {
+        impl.playDebugParsed = true;
+        if (const char* spec = std::getenv("VLK_EDITOR_PLAY_DEBUG")) {
+            std::string_view rest = spec;
+            bool allParsed = true;
+            while (allParsed && !rest.empty()) {
+                const size_t separator = rest.find(';');
+                const std::string_view item = rest.substr(
+                    0, separator == std::string_view::npos ? rest.size() : separator);
+                rest = separator == std::string_view::npos
+                    ? std::string_view{}
+                    : rest.substr(separator + 1);
+                if (item == "play" || item == "pause" || item == "stop" || item == "quit") {
+                    Impl::PlayDebugStep step;
+                    step.kind = item == "play"   ? Impl::PlayDebugStep::Kind::Play
+                              : item == "pause"  ? Impl::PlayDebugStep::Kind::Pause
+                              : item == "stop"   ? Impl::PlayDebugStep::Kind::Stop
+                                                 : Impl::PlayDebugStep::Kind::Quit;
+                    impl.playDebugSteps.push_back(std::move(step));
+                } else if (item.rfind("wait:", 0) == 0) {
+                    Impl::PlayDebugStep step;
+                    step.kind = Impl::PlayDebugStep::Kind::Wait;
+                    step.frames = std::strtoull(std::string(item.substr(5)).c_str(),
+                                                nullptr, 10);
+                    impl.playDebugSteps.push_back(std::move(step));
+                } else if (item.rfind("pos:", 0) == 0) {
+                    Impl::PlayDebugStep step;
+                    step.kind = Impl::PlayDebugStep::Kind::Position;
+                    step.node = std::string(item.substr(4));
+                    impl.playDebugSteps.push_back(std::move(step));
+                } else {
+                    allParsed = false;
+                }
+            }
+            if (allParsed && !impl.playDebugSteps.empty()) {
+                VLK_LOG_INFO("Editor: play-debug script armed ({} steps)", impl.playDebugSteps.size());
+            } else {
+                VLK_LOG_WARN("Editor: VLK_EDITOR_PLAY_DEBUG='{}' not understood (expected "
+                             "'play'/'pause'/'stop'/'wait:N'/'pos:NAME'/'quit', "
+                             "semicolon-separated)",
+                             spec);
+                impl.playDebugSteps.clear();
+            }
+        }
+    }
+
+    while (impl.playDebugCursor < impl.playDebugSteps.size() &&
+           frame >= impl.playDebugDueFrame) {
+        const Impl::PlayDebugStep& step = impl.playDebugSteps[impl.playDebugCursor];
+        switch (step.kind) {
+            case Impl::PlayDebugStep::Kind::Wait:
+                impl.playDebugDueFrame = frame + step.frames;
+                break;
+            case Impl::PlayDebugStep::Kind::Play:
+                VLK_LOG_INFO("Editor: play-debug -> play");
+                play();
+                break;
+            case Impl::PlayDebugStep::Kind::Pause:
+                VLK_LOG_INFO("Editor: play-debug -> pause");
+                pause();
+                break;
+            case Impl::PlayDebugStep::Kind::Stop:
+                VLK_LOG_INFO("Editor: play-debug -> stop");
+                stop();
+                break;
+            case Impl::PlayDebugStep::Kind::Position: {
+                Node* target = impl.sceneRoot != nullptr
+                    ? impl.sceneRoot->findChild(step.node, /*recursive=*/true)
+                    : nullptr;
+                if (auto* transform = dynamic_cast<TransformNode*>(target)) {
+                    const glm::vec3 position = transform->worldPosition();
+                    VLK_LOG_INFO("Editor: play-debug pos '{}' = ({:.4f}, {:.4f}, {:.4f})",
+                                 step.node, position.x, position.y, position.z);
+                } else {
+                    VLK_LOG_WARN("Editor: play-debug pos '{}': node not found "
+                                 "(or has no transform)",
+                                 step.node);
+                }
+                break;
+            }
+            case Impl::PlayDebugStep::Kind::Quit:
+                VLK_LOG_INFO("Editor: play-debug quit");
+                if (impl.quitCallback)
+                    impl.quitCallback();
+                else
+                    VLK_LOG_WARN("Editor: play-debug quit without a quit callback");
+                break;
+        }
+        ++impl.playDebugCursor;
+    }
+}
+
 void Editor::drawViewportPanel() {
     Impl& impl = *impl_;
 
@@ -2038,6 +2319,10 @@ void Editor::drawViewportPanel() {
     ImGui::Begin("Viewport");
     ImGui::PopStyleVar();
     ImGui::Indent(6.0f);
+
+    // -- Transport toolbar (ED-2): play/pause/stop above the gizmo row -------
+    drawPlayToolbar();
+    ImGui::Separator();
 
     // -- Toolbar: gizmo operations + snap + fly camera -------------------------
     struct OpEntry {
@@ -2123,7 +2408,10 @@ void Editor::drawStatsPanel() {
     else
         ImGui::Text("FPS: --");
     ImGui::Text("Nodes: %u", impl.nodeCount);
-    ImGui::Text("Playing: %s", impl.playing ? "yes" : "paused");
+    const char* playStateName = impl.playState == PlayState::Playing ? "playing"
+        : impl.playState == PlayState::Paused                        ? "paused"
+                                                                     : "stopped";
+    ImGui::Text("Simulation: %s", playStateName);
 
     const std::filesystem::path scenePath = SceneManager::get().currentScenePath();
     const std::string sceneName = scenePath.empty() ? std::string("(none)")

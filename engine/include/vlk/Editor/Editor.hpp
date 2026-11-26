@@ -19,6 +19,13 @@ class Node;
 class TransformNode;
 class SerializeNode;
 
+/// Editor transport state (ED-2). Stopped: the scene shows its saved (pre-
+/// play) state and the simulation is off. Playing: physics + node updates
+/// step (the application's existing playing gate). Paused: the simulation is
+/// frozen while rendering and editing continue; Play resumes it, Stop always
+/// restores the pre-play snapshot.
+enum class PlayState { Stopped, Playing, Paused };
+
 /// Editor shell (milestone B): a Dear ImGui dockspace overlaying the
 /// application window — hierarchy, inspector, viewport/stats panels and
 /// scene-file controls. The application owns the editor (composition) and
@@ -36,7 +43,7 @@ class SerializeNode;
 ///
 /// While the editor has the mouse/keyboard (ImGui capture), the application
 /// is expected to gate game input via wantsMouse()/wantsKeyboard(), and
-/// simulation via playing().
+/// simulation via playState() (stepped only while Playing).
 ///
 /// Milestone C adds the editing capabilities on top of the shell:
 ///  - Viewport panel: live camera preview (the scene pass's offscreen
@@ -51,6 +58,9 @@ class SerializeNode;
 ///  - Undo/redo: transform edits (gizmo drags + inspector widgets) and node
 ///    deletions (serialized-subtree snapshots), Ctrl+Z/Ctrl+Y, history cap.
 ///  - Scene files: Save Scene As... modal and New Scene (untitled.scene).
+///  - Play/Stop transport (ED-2): ▶ Play / ⏸ Pause / ⏹ Stop toolbar over the
+///    viewport. Play captures the active scene into a snapshot; Stop rebuilds
+///    the tree from it — play-session edits are discarded.
 class VLK_API Editor {
 public:
     Editor();
@@ -89,10 +99,25 @@ public:
     bool wantsMouse() const;
 
     // -- Simulation control ------------------------------------------------------
-    /// Bound to the editor's Play/Pause control; the application loop only
-    /// steps physics + node updates while this is true (rendering continues).
-    bool playing() const;
-    void setPlaying(bool playing);
+    /// Editor transport state; the application loop steps physics + node
+    /// updates only while this is Playing (rendering and editing run in
+    /// every state).
+    PlayState playState() const;
+    /// ▶ Play: from Stopped, captures the active scene into the pre-play
+    /// snapshot ({scenePath, rootType, tree}) and enables simulation; from
+    /// Paused, resumes the frozen simulation. No-op while Playing. Rejected
+    /// (logged) when no scene is loaded.
+    void play();
+    /// ⏸ Pause: freezes simulation ticks (rendering + editing continue; the
+    /// application's accumulator resets so resuming starts a fresh fixed
+    /// step). No-op unless Playing.
+    void pause();
+    /// ⏹ Stop: restores the pre-play snapshot — the live (possibly edited)
+    /// scene tree is destroyed and rebuilt from the capture, so play-session
+    /// edits are discarded. Queued here and applied at the frame boundary by
+    /// applyPendingNodeDestruction() (the outgoing tree's GPU resources must
+    /// outlive the frame being recorded). No-op when Stopped.
+    void stop();
 
     // -- Editor camera ---------------------------------------------------------
     /// The viewport's fly camera state. While on, the editor binds its own
@@ -106,9 +131,10 @@ public:
     void setQuitCallback(std::function<void()> callback);
 
     /// Processes queued hierarchy operations (Delete, drag&drop reparenting)
-    /// at a frame boundary. Destroying nodes mid-frame would free GPU
-    /// resources the command buffer being recorded references, so the panels
-    /// only queue the operations and the application loop calls this after
+    /// at a frame boundary, plus a queued Stop (ED-2: the pre-play snapshot
+    /// restore). Destroying nodes mid-frame would free GPU resources the
+    /// command buffer being recorded references, so the panels only queue
+    /// the operations and the application loop calls this after
     /// SceneManager::applyPendingSceneChange().
     void applyPendingNodeDestruction();
 
@@ -149,6 +175,22 @@ private:
     /// CPU triangle picking over MeshNodes. A miss clears the selection
     /// unless `keepOnMiss` (Shift+click).
     void resolveViewportPick(const float screenPos[2], bool keepOnMiss);
+
+    // -- Play/Stop transport (ED-2) ------------------------------------------------
+    /// Toolbar row at the top of the Viewport panel: Play/Pause toggle +
+    /// Stop, the state label and (while a play session is live) the
+    /// discard-on-Stop hint.
+    void drawPlayToolbar();
+    /// Applies a stop queued by stop(): destroys the live scene tree and
+    /// rebuilds it from the pre-play snapshot (registry-create + load +
+    /// re-attach + resolve pending connections). Frame-boundary work — the
+    /// outgoing tree's GPU resources must outlive the frame that referenced
+    /// them.
+    void applyStopRestore();
+    /// Verification hook (inert without the env var): drives play/pause/
+    /// stop, logs node world positions and quits from the semicolon-
+    /// separated VLK_EDITOR_PLAY_DEBUG grammar (see the .cpp).
+    void updatePlayDebugHook();
 
     void drawViewportPanel();
     void drawStatsPanel();

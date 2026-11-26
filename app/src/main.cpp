@@ -146,10 +146,11 @@ protected:
 
     void onEditorInit(vlk::Editor& editor) override {
         // The editor inspects the engine root: the loaded scene tree plus any
-        // standalone nodes (the glTF crate). Rendering runs unpaused by
-        // default; the editor's Play control gates physics + node updates.
+        // standalone nodes (the glTF crate). The transport toolbar (Play/
+        // Pause/Stop, ED-2) gates physics + node updates; the sandbox boots
+        // STOPPED — the pre-play scene is the untouched loaded state, and
+        // Play/Stop never permanently edits it (Stop restores the snapshot).
         editor.setScene(&getRootNode());
-        editor.setPlaying(true);
         VLK_LOG_INFO("Sandbox editor attached (hierarchy/inspector over the engine root)");
     }
 

@@ -115,6 +115,36 @@ void SceneManager::applyPendingSceneChange() {
     loadScene(*pendingPath_); // resets pendingPath_ on success
 }
 
+bool SceneManager::adoptScene(std::shared_ptr<Node> scene,
+                              const std::filesystem::path& path) {
+    if (root_ == nullptr) {
+        VLK_LOG_ERROR("SceneManager not initialized (init(root) required)");
+        return false;
+    }
+    if (!scene)
+        return false;
+
+    if (currentScene_) {
+        currentScene_->destroyTree();
+        currentScene_.reset();
+    }
+
+    root_->addChild(scene); // starts the tree when the root is active
+    if (!scene->isStarted()) {
+        // Defensive: guarantee a started scene even if the app did not start
+        // its root node (mirrors loadScene).
+        scene->startTree();
+    }
+    scene->resolvePendingConnections(*scene);
+    currentScene_ = std::move(scene);
+    currentScenePath_ = path.empty()
+        ? std::filesystem::path{}
+        : std::filesystem::path(fs::normalized(path.string()));
+
+    VLK_LOG_INFO("Adopted scene '{}' as the current scene", currentScene_->name());
+    return true;
+}
+
 std::shared_ptr<Node> SceneManager::instantiate(const std::filesystem::path& path) const {
     std::shared_ptr<Node> instance = buildSceneTree(path);
     if (!instance)

@@ -203,9 +203,12 @@ int Application::run() {
         context_->fixedDt = fixedDt;
         currentContext() = context_.get();
 
-        // The editor's play state gates simulation (rendering continues); its
-        // input capture gates game actions (InputManager).
-        const bool playing = !systems_->editor || systems_->editor->playing();
+        // The editor's play state gates simulation (rendering continues):
+        // physics + node updates step only while the transport is Playing
+        // (Stopped and Paused keep the frame rendering + editing). Its input
+        // capture gates game actions (InputManager).
+        const bool playing = !systems_->editor ||
+                             systems_->editor->playState() == PlayState::Playing;
         context_->playing = playing;
         systems_->input->setUIWantsInput(systems_->editor &&
                                          (systems_->editor->wantsMouse() ||
