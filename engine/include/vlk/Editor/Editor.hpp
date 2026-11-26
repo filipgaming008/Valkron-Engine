@@ -86,11 +86,9 @@ enum class PlayState { Stopped, Playing, Paused };
 ///    tracking, shared unsaved-changes close prompt); .png/.jpg opens a
 ///    texture preview popup (the texture resolved through
 ///    Renderer::getTextureView); .gltf/... opens a read-only mesh info
-///    popup; anything else does nothing. Script tabs SHARE the top tab bar
-///    (drawn after the scene tabs — one bar, one dirty-dot/close-prompt
-///    model); their editing surface is a "Script Editor" window docked with
-///    the Viewport. Saving a script does NOT hot-reload running LuaScripts
-///    (they re-read their source on scene reload/play).
+///    popup; anything else does nothing. Saving a script does NOT
+///    hot-reload running LuaScripts (they re-read their source on scene
+///    reload/play).
 ///  - Project save/load (ED-5): File > New/Open/Save/Save As Project manage a
 ///    `.vproj` file (ProjectData: name, open scene files in tab order, the
 ///    active scene, recent projects — JSON through the engine Serializer).
@@ -102,6 +100,15 @@ enum class PlayState { Stopped, Playing, Paused };
 ///    Assets panel pre-filtered on ".vproj" is the Open Project picker; a
 ///    File > Open Recent Project submenu lists the persisted recents.
 ///    File > Quit prompts over unsaved scenes/scripts/project shape.
+///  - Script tabs in the Viewport (ED-7): scripts are NOT top-level tabs —
+///    the Viewport window is a tab container ([Scene] [Script: foo.lua] ...)
+///    whose inner tab bar holds the Scene tab (preview + picking + gizmos +
+///    fly — the ONLY selection keeping scene input live) and one tab per open
+///    script (its editing surface INSIDE the tab). A "Scripts" dropdown in
+///    the Viewport's toolbar row lists open scripts (check mark + dirty
+///    asterisk), opens one via the Assets panel ("Open Script...") and closes
+///    the current one (shared unsaved prompt). The top tab bar is scenes-only
+///    again.
 class VLK_API Editor {
 public:
     Editor();
@@ -299,10 +306,11 @@ private:
     /// scene; unsaved dot, middle-click/X close) + the unsaved-changes
     /// prompt modal.
     void drawSceneTabBar();
-    /// Resolves a tab-bar click on the COMBINED tab index (scene tabs first,
-    /// then script tabs): a scene click yields the script selection and
-    /// queues the activation; a script click swaps the editing surface.
-    /// Shared by the real bar clicks and the clicktab:N verification hook.
+    /// Resolves a click on the top scene tab bar (scenes only since ED-7 —
+    /// script tabs are selected in the Viewport's inner tab group): the
+    /// click activates the scene (queued) and shows the Viewport's Scene
+    /// tab. Shared by the real bar clicks and the clicktab:N verification
+    /// hook.
     void handleTabBarClick(int combinedIndex);
     /// The Save / Don't Save / Cancel modal for the tab pending a close.
     void drawClosePromptModal();
@@ -343,10 +351,22 @@ private:
     /// File > Open Project... (ED-6.3): raises + focuses the Assets panel
     /// pre-filtered on ".vproj" (the project picker).
     void openProjectPicker();
-    /// The script editing surface for the ACTIVE script tab (multiline
-    /// buffer, Save button + dirty tracking). Docked with the Viewport (same
-    /// center dock node); the tab itself lives in the top tab bar.
-    void drawScriptEditorPanel();
+    /// ED-7: selects a tab of the Viewport's inner tab group (-1 = the Scene
+    /// tab, else the script tab at that index). Shared by the inner tab-bar
+    /// clicks (the ED-6.4 every-tab IsItemClicked rule), the Scripts menu's
+    /// items and the browser hook's scripttab:N step.
+    void selectViewportTab(int index);
+    /// ED-7: the Scripts menu's browsable open action — the Assets panel
+    /// raised + focused and pre-filtered on ".lua" (the File > Open
+    /// Project... pattern, ED-6.3).
+    void openScriptPicker();
+    /// ED-7: the "Scripts" dropdown in the Viewport window's toolbar row
+    /// (always visible, whatever inner tab is selected): open scripts as
+    /// items (check mark on the active one, " *" when dirty), "Open
+    /// Script..." and Close for the current script. The script editing
+    /// surface is drawn INSIDE its Viewport tab (the ED-4 "Script Editor"
+    /// window is gone) — see drawViewportPanel.
+    void drawScriptsMenu();
     /// Opens (or focuses) the script tab for `path` and selects it. -1 when
     /// the file cannot be read.
     int openScriptTab(const std::filesystem::path& path);
@@ -372,9 +392,9 @@ private:
     /// The read-only mesh info popup (file name + vertex/index counts).
     void drawMeshInfo();
     /// Verification hook (inert without the env var): drives the browser
-    /// listing/filter and double-click equivalents + script editing/saving
-    /// from the semicolon-separated VLK_EDITOR_BROWSER_DEBUG grammar (see
-    /// the .cpp).
+    /// listing/filter and double-click equivalents + script editing/saving +
+    /// the Viewport script-tab selection (scripttab:N, closescript) from the
+    /// semicolon-separated VLK_EDITOR_BROWSER_DEBUG grammar (see the .cpp).
     void updateBrowserDebugHook();
 
     // -- Project (ED-5) -----------------------------------------------------------
@@ -400,7 +420,16 @@ private:
     /// semicolon-separated VLK_EDITOR_PROJECT_DEBUG grammar (see the .cpp).
     void updateProjectDebugHook();
 
+    /// ED-7: the Viewport panel is a TAB CONTAINER — an inner tab bar with
+    /// the Scene tab (preview + picking + gizmos, the ONLY tab whose
+    /// selection keeps scene input live) and one tab per open script (the
+    /// editing surface inside the tab, dirty dot + close prompt). The
+    /// selection + scene-input-gate transition is logged.
     void drawViewportPanel();
+    /// ED-7: the Scene tab's content — camera preview, camera binding/fly
+    /// update, viewport picking, gizmo, selection summary. Only called while
+    /// the Viewport's Scene tab is selected (the scene-input gate).
+    void drawViewportSceneContent();
     void drawStatsPanel();
     void requestNewScene();
     void saveCurrentScene();

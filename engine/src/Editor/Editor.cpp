@@ -552,6 +552,9 @@ struct Editor::Impl {
     /// True once a non-empty VLK_EDITOR_TAB_DEBUG parsed (click instrumentation
     /// + extra logging run only then).
     bool tabDebugArmed = false;
+    /// ED-7: one-shot "top tab bar draws scene tabs only" evidence line,
+    /// printed on the first armed frame the bar draws.
+    bool topBarLogged = false;
     size_t tabDebugCursor = 0;
     uint64_t tabDebugDueFrame = 0; // first editor frame the next step may run on
     std::vector<TabDebugStep> tabDebugSteps;
@@ -575,14 +578,13 @@ struct Editor::Impl {
     std::string pendingBrowserToggle;
     bool browserDumpVisible = false;
 
-    // -- Script tabs (ED-4) --------------------------------------------------------
-    /// Script edit tabs share the TOP TAB BAR with the scene tabs (ED-4
-    /// decision, drawn after them) but live in the Editor, not the
-    /// SceneManager: they hold a text buffer + a file path, never a scene
-    /// tree, so selecting one does not touch the scene attachment/undo/play
-    /// machinery. The editing surface is the "Script Editor" window (docked
-    /// with the Viewport); the buffer shown there belongs to the ACTIVE
-    /// script tab (activeScriptId).
+    // -- Script tabs (ED-4, ED-7) ---------------------------------------------------
+    /// Script edit tabs live in the Editor, not the SceneManager: they hold
+    /// a text buffer + a file path, never a scene tree, so selecting one
+    /// does not touch the scene attachment/undo/play machinery. Since ED-7
+    /// they are NOT top-level tabs: they render in the VIEWPORT window's
+    /// inner tab group (after the Scene tab), with the editing surface drawn
+    /// inside the selected script tab (activeScriptId).
     struct ScriptTab {
         std::filesystem::path path; // absolute source file
         std::string buffer;         // editable text (CallbackResize-backed)
@@ -590,11 +592,9 @@ struct Editor::Impl {
         uint64_t id = 0;            // stable id (prompt + pending closes)
     };
     std::vector<ScriptTab> scriptTabs;
-    /// The selected script tab; -1 while the tab bar selects a scene row.
+    /// The selected script tab; -1 while the Viewport's inner tab group
+    /// selects the Scene tab (preview + picking + gizmos + fly).
     int64_t activeScriptId = -1;
-    /// Which script tab the Script Editor last auto-focused (-1 = none) —
-    /// the Viewport/Script Editor focus handoff fires on changes only.
-    int64_t lastFocusedScriptId = -1;
     uint64_t nextScriptId = 1;
     /// Queued script closes (requested mid-tab-bar-iteration; applied at the
     /// frame boundary by applyPendingScriptOps).
@@ -611,6 +611,10 @@ struct Editor::Impl {
     /// switch (the answer applies to EVERY open tab), Quit = app close.
     enum class ClosePromptMode { Tab, AllTabs, Quit };
     ClosePromptMode closePromptMode = ClosePromptMode::Tab;
+    /// ED-7: the last LOGGED Viewport tab selection ("scene" or
+    /// "script '<name>'") — the selection + scene-input-gate log in
+    /// drawViewportPanel fires on changes only (no per-frame spam).
+    std::string lastViewportTabLog;
 
     // -- Project (ED-5) ------------------------------------------------------------
     /// Live project session: name + recents (the OPEN SCENES live in the
@@ -760,10 +764,11 @@ struct Editor::Impl {
 
     // -- Browser debug hook (ED-4 verification; inert without the env var) --------
     struct BrowserDebugStep {
-        enum class Kind { Wait, List, Filter, Refresh, Open, Scenes, Scripts, Edit, Save, Texture, ProjectPicker, Toggle, Rows, Quit };
+        enum class Kind { Wait, List, Filter, Refresh, Open, Scenes, Scripts, Edit, Save, Texture, ProjectPicker, Toggle, Rows, ScriptTab, CloseScript, Answer, Quit };
         Kind kind = Kind::Wait;
         uint64_t frames = 0; // Wait: frames to hold
         std::string text;    // Filter/Open/Edit/Texture/Toggle: argument
+        int64_t index = 0;   // ScriptTab: viewport tab index (-1 = Scene tab)
     };
     uint64_t browserDebugFrame = 0;
     bool browserDebugParsed = false;
@@ -1148,7 +1153,6 @@ void Editor::shutdown() {
     // their own (the descriptor sets below do).
     impl.scriptTabs.clear();
     impl.activeScriptId = -1;
-    impl.lastFocusedScriptId = -1;
     impl.pendingScriptOps.clear();
     impl.closePromptIsScript = false;
     // ED-5: project session state is strings only (no GPU/scene pointers);
@@ -1677,8 +1681,7 @@ void Editor::render(CommandBuffer* cmd) {
     drawInspectorPanel();
     drawViewportPanel();
     drawStatsPanel();
-    drawBrowserPanel();      // ED-4: bottom-left asset browser
-    drawScriptEditorPanel(); // ED-4: active script tab's editing surface
+    drawBrowserPanel(); // ED-4: bottom-left asset browser
 
     ImGui::Render();
 
@@ -1719,15 +1722,10 @@ void Editor::drawMainWindow() {
     // info popups it requests are opened below, in this window's scope).
     updateBrowserDebugHook();
 
-    // ED-4 focus handoff between the Script Editor and the Viewport (they
-    // share the center dock node as tabs): a newly selected script raises
-    // the editor surface, falling back to the scene tabs raises the
-    // Viewport. Fires on CHANGES only — the user's own dock focus is not
-    // fought.
-    if (impl.activeScriptId != impl.lastFocusedScriptId) {
-        ImGui::SetWindowFocus(impl.activeScriptId >= 0 ? "Script Editor" : "Viewport");
-        impl.lastFocusedScriptId = impl.activeScriptId;
-    }
+    // ED-7 note: the ED-4 Script Editor <-> Viewport focus handoff is GONE —
+    // script editing now happens INSIDE the Viewport window (its inner tab
+    // group), so there is no second window to raise and no focus to fight
+    // over; the inner tab bar's own selection is the whole story.
 
     // ED-5 verification hook (inert without VLK_EDITOR_PROJECT_DEBUG):
     // scripted project new/open/save + scene adds/activations + session
@@ -1931,10 +1929,8 @@ void Editor::buildDefaultDockLayout(uint32_t dockspaceId, float width, float hei
     ImGui::DockBuilderDockWindow("Assets", leftBottom);
     ImGui::DockBuilderDockWindow("Inspector", right);
     ImGui::DockBuilderDockWindow("Viewport", center);
-    // ED-4: the script editing surface shares the Viewport's dock node (one
-    // tabbed region — a selected script tab raises the Script Editor, a
-    // scene tab the Viewport; see the focus handoff in drawMainWindow).
-    ImGui::DockBuilderDockWindow("Script Editor", center);
+    // ED-7: script editing lives INSIDE the Viewport window (inner tab
+    // group) — there is no separate "Script Editor" window to dock.
     ImGui::DockBuilderDockWindow("Stats", bottom);
     ImGui::DockBuilderFinish(dockspaceId);
 }
@@ -1943,32 +1939,39 @@ void Editor::buildDefaultDockLayout(uint32_t dockspaceId, float width, float hei
 // Panels — scene tabs (ED-3)
 // ---------------------------------------------------------------------------
 
-/// The tab bar row at the top of the host window: one tab per open scene,
-/// followed by one tab per open SCRIPT (ED-4). Tab labels stay STABLE across
+/// The tab bar row at the top of the host window: one tab per open SCENE.
+/// ED-7: script tabs moved OUT of this bar — they render in the Viewport
+/// window's inner tab group now, so the top bar is scenes-only again.
+/// Tab labels stay STABLE across
 /// frames (ImGui identifies tab items by their label hash — a label that
 /// changes with the dirty state would re-hash and scramble the bar); the
 /// unsaved dot is ImGui's built-in ImGuiTabItemFlags_UnsavedDocument marker
 /// (drawn, no glyph needed). X / middle-click set *p_open = false for one
-/// frame → the close is requested then. The two tab kinds share the bar but
-/// live in different models: scene tabs are the SceneManager's (ED-3),
-/// script tabs the Editor's own (they select an editing surface, never a
-/// scene attachment).
+/// frame → the close is requested then. Scene tabs are the SceneManager's
+/// (ED-3).
 void Editor::drawSceneTabBar() {
     Impl& impl = *impl_;
     SceneManager& scenes = SceneManager::get();
     const int sceneCount = scenes.tabCount();
-    if (sceneCount == 0 && impl.scriptTabs.empty())
+    if (sceneCount == 0)
         return;
 
-    /// COMBINED index of the tab the user CLICKED this frame: [0, sceneCount)
-    /// = scene tab, sceneCount + i = script tab i, -1 = none. ImGui's own
+    /// Index of the SCENE tab the user CLICKED this frame, -1 = none.
+    /// ImGui's own
     /// reported selection is NOT used for activation: it lags the engine
     /// (SetSelected catch-up, bar rebuilds after a project switch) — treating
     /// a selection change as a click queued a switch EVERY FRAME and made the
     /// two selections chase each other forever.
     int uiClicked = -1;
     if (ImGui::BeginTabBar("SceneTabs", ImGuiTabBarFlags_None)) {
-        const bool scriptSelected = impl.activeScriptId >= 0;
+        // ED-7 evidence (verification runs): this bar draws the SceneManager's
+        // scene tabs ONLY — script tabs live in the Viewport's inner tab group.
+        if (impl.tabDebugArmed && !impl.topBarLogged) {
+            impl.topBarLogged = true;
+            VLK_LOG_INFO("Editor: tab-debug top tab bar draws {} SCENE tab(s) only — "
+                         "script tabs are Viewport-only (ED-7)",
+                         sceneCount);
+        }
         for (int index = 0; index < sceneCount; ++index) {
             const SceneTab* tab = scenes.tab(index);
             if (!tab)
@@ -1982,9 +1985,9 @@ void Editor::drawSceneTabBar() {
                 flags |= ImGuiTabItemFlags_UnsavedDocument;
             // Follow out-of-band activations (project restore / tests /
             // verification hooks): the engine's active tab is forced into
-            // the bar's selection. Not forced while a script tab is selected
-            // (it would fight the script selection every frame).
-            if (index == scenes.activeIndex() && !scriptSelected)
+            // the bar's selection. ED-7: unconditionally now — script tabs
+            // no longer share this bar (no selection to fight).
+            if (index == scenes.activeIndex())
                 flags |= ImGuiTabItemFlags_SetSelected;
             // The X button / middle-click flip *p_open to false for one
             // frame — the close is requested then (queued to the boundary).
@@ -2013,60 +2016,33 @@ void Editor::drawSceneTabBar() {
             if (!open)
                 requestCloseTab(index); // X button or middle-click
         }
-        // Script tabs (ED-4), after the scene tabs: file name as the label,
-        // same unsaved-dot + close-prompt semantics as scenes.
-        for (size_t scriptIndex = 0; scriptIndex < impl.scriptTabs.size(); ++scriptIndex) {
-            const Impl::ScriptTab& script = impl.scriptTabs[scriptIndex];
-            ImGuiTabItemFlags flags = ImGuiTabItemFlags_None;
-            if (script.dirty)
-                flags |= ImGuiTabItemFlags_UnsavedDocument;
-            if (static_cast<int64_t>(script.id) == impl.activeScriptId)
-                flags |= ImGuiTabItemFlags_SetSelected;
-            bool open = true;
-            const std::string label = script.path.filename().string();
-            const bool selected = ImGui::BeginTabItem(label.c_str(), &open, flags);
-            if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
-                uiClicked = sceneCount + static_cast<int>(scriptIndex);
-                if (impl.tabDebugArmed)
-                    VLK_LOG_INFO("Editor: tab-debug tab bar click: script tab {} "
-                                 "(selected={})",
-                                 scriptIndex, selected);
-            }
-            if (selected)
-                ImGui::EndTabItem();
-            if (!open)
-                requestCloseScriptTab(scriptIndex); // X button or middle-click
-        }
         ImGui::EndTabBar();
     }
 
-    // Click-to-activate (combined): a real click switches — a scene click
-    // yields the script selection (the scene activates only when it is not
-    // already the active one); a script click only swaps the editing
-    // surface (no scene state changes). The verification hook's clicktab:N
-    // runs through the same handler.
+    // Click-to-activate: a real click switches — the scene activates only
+    // when it is not already the active one, and the click also selects the
+    // Scene tab of the Viewport's inner tab group (ED-7: scene input is
+    // live again). The verification hook's clicktab:N runs through the
+    // same handler.
     if (uiClicked >= 0)
         handleTabBarClick(uiClicked);
 }
 
-/// Resolves a click on the tab bar's combined index (the shared activation
-/// path — real bar clicks and the clicktab:N hook step land here).
+/// Resolves a click on the top scene tab bar (ED-7: scene tabs ONLY —
+/// script tabs are selected in the Viewport's inner tab group, see
+/// selectViewportTab). Shared by the real bar clicks and the clicktab:N
+/// hook step.
 void Editor::handleTabBarClick(int combinedIndex) {
     Impl& impl = *impl_;
     SceneManager& scenes = SceneManager::get();
-    const int sceneCount = scenes.tabCount();
     if (combinedIndex < 0)
         return;
-    if (combinedIndex < sceneCount) {
-        impl.activeScriptId = -1;
-        if (combinedIndex != scenes.activeIndex()) {
-            VLK_LOG_INFO("Editor: tab bar click activates scene tab {}", combinedIndex);
-            activateTab(combinedIndex);
-        }
-    } else {
-        const size_t scriptIndex = static_cast<size_t>(combinedIndex - sceneCount);
-        if (scriptIndex < impl.scriptTabs.size())
-            impl.activeScriptId = static_cast<int64_t>(impl.scriptTabs[scriptIndex].id);
+    if (combinedIndex >= scenes.tabCount())
+        return;
+    impl.activeScriptId = -1; // a scene click shows the Scene tab again
+    if (combinedIndex != scenes.activeIndex()) {
+        VLK_LOG_INFO("Editor: tab bar click activates scene tab {}", combinedIndex);
+        activateTab(combinedIndex);
     }
 }
 
@@ -3695,8 +3671,10 @@ void Editor::updatePlayDebugHook() {
 ///                      re-bind and the position log have a target
 ///     "open:PATH"      openScene() with an ASSET-RELATIVE scene path
 ///     "activate:N"     activateTab(N) — the real queued switch path
-///     "clicktab:N"     synthesize a TOP TAB BAR click on the combined tab
-///                      index (scene tabs first, then scripts) — the same
+///     "clicktab:N"     synthesize a TOP TAB BAR click on scene tab N
+///                      (ED-7: scenes only — script tabs live in the
+///                      Viewport's inner tab group; select those with the
+///                      browser hook's scripttab:N) — the same
 ///                      handleTabBarClick path a real left-click resolves
 ///                      (ED-6.4)
 ///     "close:N"        requestCloseTab(N) — a dirty tab opens the prompt
@@ -3753,9 +3731,9 @@ void Editor::updateTabDebugHook() {
                     push(Impl::TabDebugStep::Kind::Activate, {},
                          std::atoll(std::string(item.substr(9)).c_str()));
                 } else if (item.rfind("clicktab:", 0) == 0) {
-                    // ED-6.4: synthesize a TOP TAB BAR click on the combined
-                    // tab index (scene tabs first, then scripts) — the same
-                    // handleTabBarClick path a real left-click resolves.
+                    // ED-6.4: synthesize a TOP TAB BAR click on scene tab N
+                    // (ED-7: scenes only) — the same handleTabBarClick path
+                    // a real left-click resolves.
                     push(Impl::TabDebugStep::Kind::ClickTab, {},
                          std::atoll(std::string(item.substr(9)).c_str()));
                 } else if (item.rfind("close:", 0) == 0) {
@@ -4156,7 +4134,79 @@ void Editor::drawBrowserPanel() {
     ImGui::End();
 }
 
-// -- Script tabs -----------------------------------------------------------------
+// -- Script tabs (ED-4), Viewport tab group (ED-7) --------------------------------
+
+/// ED-7: selects a tab of the Viewport's inner tab group: -1 = the Scene
+/// tab, [0, scriptTabs.size()) = that script tab. Shared by the inner
+/// tab-bar clicks (the ED-6.4 every-tab IsItemClicked rule), the Scripts
+/// menu's items and the browser hook's scripttab:N step. The selection +
+/// scene-input-gate log fires from drawViewportPanel on the change.
+void Editor::selectViewportTab(int index) {
+    Impl& impl = *impl_;
+    if (index < 0) {
+        impl.activeScriptId = -1;
+        return;
+    }
+    if (static_cast<size_t>(index) < impl.scriptTabs.size())
+        impl.activeScriptId = static_cast<int64_t>(impl.scriptTabs[static_cast<size_t>(index)].id);
+}
+
+/// ED-7: the Scripts menu's browsable open action (the File > Open Project...
+/// pattern, ED-6.3): raises + focuses the Assets panel pre-filtered on
+/// ".lua" — a double-click / Enter on a script row opens it as a Viewport
+/// script tab. The focus change is deferred to the host-window scope
+/// (pendingBrowserFocus) so it survives the menu popup stack.
+void Editor::openScriptPicker() {
+    Impl& impl = *impl_;
+    impl.showBrowser = true;
+    ensureBrowserRoot();
+    impl.browser.setFilter(".lua");
+    std::snprintf(impl.browserFilter, sizeof(impl.browserFilter), "%s",
+                  impl.browser.filter().c_str());
+    impl.pendingBrowserFocus = true;
+    VLK_LOG_INFO("Editor: Assets panel raised + focused as the script picker "
+                 "(filtered on '.lua') — double-click a .lua to open it as a "
+                 "Viewport script tab");
+}
+
+/// ED-7: the "Scripts" dropdown, drawn in the Viewport window's toolbar row
+/// (content area, next to the transport buttons — visible whatever inner tab
+/// is selected, so it can also switch scripts FROM a script tab). Contents:
+/// one item per open script (check mark on the active one, " *" when dirty,
+/// a disabled placeholder when the list is empty — the ED-6.3 lesson),
+/// "Open Script..." (the browsable action above) and "Close" for the current
+/// script (dirty tabs get the shared unsaved-changes prompt).
+void Editor::drawScriptsMenu() {
+    Impl& impl = *impl_;
+    if (!ImGui::BeginMenu("Scripts"))
+        return;
+
+    if (impl.scriptTabs.empty())
+        ImGui::MenuItem("(no scripts open)", nullptr, /*selected=*/false,
+                        /*enabled=*/false);
+    for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+        const Impl::ScriptTab& script = impl.scriptTabs[index];
+        const std::string label =
+            std::format("{}{}", script.path.filename().string(), script.dirty ? " *" : "");
+        if (ImGui::MenuItem(label.c_str(), nullptr,
+                            /*selected=*/static_cast<int64_t>(script.id) ==
+                                impl.activeScriptId))
+            selectViewportTab(static_cast<int>(index));
+    }
+    ImGui::Separator();
+    if (ImGui::MenuItem("Open Script..."))
+        openScriptPicker();
+    if (ImGui::MenuItem("Close", nullptr, /*selected=*/false,
+                        /*enabled=*/impl.activeScriptId >= 0)) {
+        for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+            if (static_cast<int64_t>(impl.scriptTabs[index].id) == impl.activeScriptId) {
+                requestCloseScriptTab(index);
+                break;
+            }
+        }
+    }
+    ImGui::EndMenu();
+}
 
 int Editor::openScriptTab(const std::filesystem::path& path) {
     Impl& impl = *impl_;
@@ -4179,8 +4229,8 @@ int Editor::openScriptTab(const std::filesystem::path& path) {
     const int index = static_cast<int>(impl.scriptTabs.size());
     impl.scriptTabs.push_back(std::move(tab));
     impl.activeScriptId = static_cast<int64_t>(impl.scriptTabs[static_cast<size_t>(index)].id);
-    VLK_LOG_INFO("Editor: script tab opened: '{}' ({} bytes)", path.string(),
-                 impl.scriptTabs[static_cast<size_t>(index)].buffer.size());
+    VLK_LOG_INFO("Editor: script tab opened in the Viewport group: '{}' ({} bytes)",
+                 path.string(), impl.scriptTabs[static_cast<size_t>(index)].buffer.size());
     return index;
 }
 
@@ -4254,51 +4304,6 @@ void Editor::applyPendingScriptOps() {
         VLK_LOG_INFO("Editor: script tab closed ('{}')", name);
     }
     impl.pendingScriptOps.clear();
-}
-
-void Editor::drawScriptEditorPanel() {
-    Impl& impl = *impl_;
-    if (impl.scriptTabs.empty())
-        return;
-
-    ImGui::SetNextWindowSize(ImVec2(560.0f, 480.0f), ImGuiCond_FirstUseEver);
-    ImGui::Begin("Script Editor");
-
-    Impl::ScriptTab* script = impl.activeScriptTab();
-    if (script == nullptr) {
-        ImGui::TextDisabled("No script tab selected — double-click a .lua file in the "
-                            "Assets browser.");
-        ImGui::End();
-        return;
-    }
-
-    // Header row: source file + Save + state.
-    ImGui::TextDisabled("%s", script->path.string().c_str());
-    ImGui::SameLine();
-    if (ImGui::Button("Save")) {
-        for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
-            if (static_cast<int64_t>(impl.scriptTabs[index].id) == impl.activeScriptId) {
-                saveScriptTab(index);
-                break;
-            }
-        }
-    }
-    ImGui::SameLine();
-    ImGui::TextDisabled("%s", script->dirty ? "unsaved changes" : "saved");
-    // Scope note: plain text this milestone (monospace bake + syntax
-    // highlighting are future work); saving does not hot-reload scripts.
-    ImGui::TextDisabled("plain text · monospace bake: future work · saving does not "
-                        "hot-reload running LuaScripts (re-read on scene reload/play)");
-
-    // The editable buffer: std::string-backed via the resize callback (the
-    // widget grows the string instead of a fixed-capacity char array).
-    ImGui::InputTextMultiline("##script", script->buffer.data(), script->buffer.size() + 1,
-                              ImVec2(-FLT_MIN, -FLT_MIN),
-                              ImGuiInputTextFlags_CallbackResize, scriptBufferResizeCallback,
-                              &script->buffer);
-    if (ImGui::IsItemEdited())
-        script->dirty = true;
-    ImGui::End();
 }
 
 // -- Popups (texture preview / mesh info) ----------------------------------------
@@ -4447,6 +4452,14 @@ void Editor::drawMeshInfo() {
 ///                    .jpg -> texture preview popup, .gltf/... -> mesh info
 ///     "scenes"       log the open scene tabs (index, id, title, dirty, tree)
 ///     "scripts"      log the script tabs (index, id, dirty, path, bytes)
+///     "scripttab:N"  ED-7: select a tab of the Viewport's inner tab group
+///                    (-1 = the Scene tab, N = the Nth script tab) — the
+///                    same selectViewportTab path the Scripts menu and the
+///                    tab clicks take
+///     "closescript"  ED-7: close the ACTIVE script tab (requestClose-
+///                    ScriptTab — a dirty tab opens the unsaved prompt;
+///                    resolve it with answer:save|dont|cancel)
+///     "answer:save|dont|cancel"  resolve the pending unsaved prompt
 ///     "edit:TEXT"    replace the ACTIVE script tab's buffer with TEXT
 ///                    ("\\n" unescapes to a newline) and mark it dirty
 ///     "save"         save the ACTIVE script tab to disk (the Ctrl+S path)
@@ -4473,10 +4486,12 @@ void Editor::updateBrowserDebugHook() {
                 rest = separator == std::string_view::npos
                     ? std::string_view{}
                     : rest.substr(separator + 1);
-                auto push = [&](Impl::BrowserDebugStep::Kind kind, std::string text = {}) {
+                auto push = [&](Impl::BrowserDebugStep::Kind kind, std::string text = {},
+                                int64_t index = 0) {
                     Impl::BrowserDebugStep step;
                     step.kind = kind;
                     step.text = std::move(text);
+                    step.index = index;
                     impl.browserDebugSteps.push_back(std::move(step));
                 };
                 if (item == "quit") {
@@ -4491,6 +4506,24 @@ void Editor::updateBrowserDebugHook() {
                     push(Impl::BrowserDebugStep::Kind::Scenes);
                 } else if (item == "save") {
                     push(Impl::BrowserDebugStep::Kind::Save);
+                } else if (item == "closescript") {
+                    // ED-7: close the ACTIVE script tab (the Scripts menu's
+                    // Close item path).
+                    push(Impl::BrowserDebugStep::Kind::CloseScript);
+                } else if (item.rfind("answer:", 0) == 0) {
+                    // ED-7: resolve the pending unsaved-changes prompt the
+                    // closescript step may have opened (Save / Don't Save /
+                    // Cancel — the shared modal).
+                    const std::string verb = std::string(item.substr(7));
+                    const int64_t choice = verb == "save" ? 0 : verb == "dont" ? 1 : 2;
+                    push(Impl::BrowserDebugStep::Kind::Answer, verb, choice);
+                } else if (item.rfind("scripttab:", 0) == 0) {
+                    // ED-7: select a tab of the Viewport's inner tab group
+                    // (-1 = the Scene tab, N = the Nth script tab) — the
+                    // selectViewportTab path the Scripts menu + tab clicks
+                    // take.
+                    push(Impl::BrowserDebugStep::Kind::ScriptTab, {},
+                         std::atoll(std::string(item.substr(10)).c_str()));
                 } else if (item == "pickproject") {
                     // ED-6.3: the File > Open Project... picker path (raise +
                     // focus + .vproj filter).
@@ -4527,7 +4560,8 @@ void Editor::updateBrowserDebugHook() {
             } else {
                 VLK_LOG_WARN("Editor: VLK_EDITOR_BROWSER_DEBUG='{}' not understood "
                              "(expected 'list'/'rows'/'toggle:FOLDER'/'filter:TEXT'/"
-                             "'refresh'/'open:REL'/'scenes'/'scripts'/'edit:TEXT'/'save'/"
+                             "'refresh'/'open:REL'/'scenes'/'scripts'/'scripttab:N'/"
+                             "'closescript'/'answer:save|dont|cancel'/'edit:TEXT'/'save'/"
                              "'texture:REL'/'pickproject'/'wait:N'/'quit', "
                              "semicolon-separated)",
                              spec);
@@ -4635,6 +4669,32 @@ void Editor::updateBrowserDebugHook() {
                 }
                 if (!saved)
                     VLK_LOG_WARN("Editor: browser-debug save: no active script tab");
+                break;
+            }
+            case Impl::BrowserDebugStep::Kind::ScriptTab:
+                VLK_LOG_INFO("Editor: browser-debug -> select Viewport tab {} "
+                             "(-1 = Scene tab, N = script tab N — the Scripts-menu/"
+                             "tab-click path)",
+                             step.index);
+                selectViewportTab(static_cast<int>(step.index));
+                break;
+            case Impl::BrowserDebugStep::Kind::Answer:
+                VLK_LOG_INFO("Editor: browser-debug -> answer '{}'", step.text);
+                resolveClosePrompt(static_cast<int>(step.index));
+                break;
+            case Impl::BrowserDebugStep::Kind::CloseScript: {
+                bool closed = false;
+                for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+                    if (static_cast<int64_t>(impl.scriptTabs[index].id) ==
+                        impl.activeScriptId) {
+                        VLK_LOG_INFO("Editor: browser-debug -> close active script tab");
+                        requestCloseScriptTab(index);
+                        closed = true;
+                        break;
+                    }
+                }
+                if (!closed)
+                    VLK_LOG_WARN("Editor: browser-debug closescript: no active script tab");
                 break;
             }
             case Impl::BrowserDebugStep::Kind::Texture:
@@ -4830,45 +4890,13 @@ void Editor::updateProjectDebugHook() {
     }
 }
 
-void Editor::drawViewportPanel() {
+/// ED-7: the Scene tab's content of the Viewport's inner tab group — the
+/// camera preview, the camera binding/fly update, viewport picking and the
+/// gizmo. ONLY called while the Scene tab is selected: a script tab's
+/// selection skips this whole scope, which is the scene-input GATE (no
+/// picking, no gizmo drawing, no fly camera while a script is edited).
+void Editor::drawViewportSceneContent() {
     Impl& impl = *impl_;
-
-    // Flush image: no window padding so the preview fills the panel.
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::Begin("Viewport");
-    ImGui::PopStyleVar();
-    ImGui::Indent(6.0f);
-
-    // -- Transport toolbar (ED-2): play/pause/stop above the gizmo row -------
-    drawPlayToolbar();
-    ImGui::Separator();
-
-    // -- Toolbar: gizmo operations + snap --------------------------------------
-    // ED-6.5: no "Fly camera" checkbox — fly controls (RMB look, WASD+QE move,
-    // wheel dolly) are ALWAYS live while the preview image is hovered, and
-    // they move the ACTIVE camera (the scene camera when one exists and
-    // playback is off, else the editor camera).
-    struct OpEntry {
-        ImGuizmo::OPERATION operation;
-        const char* label;
-    };
-    constexpr OpEntry gizmoOps[] = {
-        {ImGuizmo::TRANSLATE, "Translate"},
-        {ImGuizmo::ROTATE, "Rotate"},
-        {ImGuizmo::SCALE, "Scale"},
-    };
-    for (const OpEntry& op : gizmoOps) {
-        if (ImGui::RadioButton(op.label, impl.gizmoOperation == op.operation))
-            impl.gizmoOperation = op.operation;
-        ImGui::SameLine();
-    }
-    ImGui::Checkbox("Snap", &impl.gizmoSnap);
-    ImGui::SameLine();
-    ImGui::TextDisabled("Click: select · Shift+click empty space keeps the selection · "
-                        "RMB look · WASD+QE move · Wheel dolly");
-
-    ImGui::Unindent(6.0f);
-    ImGui::Separator();
 
     // -- Camera preview ---------------------------------------------------------
     float imageRect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -4922,6 +4950,158 @@ void Editor::drawViewportPanel() {
         ImGui::Indent(6.0f);
         ImGui::Text("Selected: %s (%s)", node->name().c_str(), node->vlkTypeName());
         ImGui::Unindent(6.0f);
+    }
+}
+
+void Editor::drawViewportPanel() {
+    Impl& impl = *impl_;
+
+    // Flush image: no window padding so the preview fills the panel.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::Begin("Viewport");
+    ImGui::PopStyleVar();
+    ImGui::Indent(6.0f);
+
+    // -- Transport toolbar (ED-2): play/pause/stop above the gizmo row -------
+    drawPlayToolbar();
+    ImGui::SameLine();
+    // ED-7: the Scripts dropdown lives in this row (window content area,
+    // always visible whatever inner tab is selected — it must be reachable
+    // from a script tab too): open scripts as items, a browsable open action
+    // (Assets panel raised + filtered on ".lua") and Close for the current.
+    drawScriptsMenu();
+    ImGui::Separator();
+
+    // -- Toolbar: gizmo operations + snap --------------------------------------
+    // ED-6.5: no "Fly camera" checkbox — fly controls (RMB look, WASD+QE move,
+    // wheel dolly) are ALWAYS live while the preview image is hovered, and
+    // they move the ACTIVE camera (the scene camera when one exists and
+    // playback is off, else the editor camera). ED-7: the gestures only get
+    // that far while the SCENE tab of the inner tab group below is selected.
+    struct OpEntry {
+        ImGuizmo::OPERATION operation;
+        const char* label;
+    };
+    constexpr OpEntry gizmoOps[] = {
+        {ImGuizmo::TRANSLATE, "Translate"},
+        {ImGuizmo::ROTATE, "Rotate"},
+        {ImGuizmo::SCALE, "Scale"},
+    };
+    for (const OpEntry& op : gizmoOps) {
+        if (ImGui::RadioButton(op.label, impl.gizmoOperation == op.operation))
+            impl.gizmoOperation = op.operation;
+        ImGui::SameLine();
+    }
+    ImGui::Checkbox("Snap", &impl.gizmoSnap);
+    ImGui::SameLine();
+    ImGui::TextDisabled("Click: select · Shift+click empty space keeps the selection · "
+                        "RMB look · WASD+QE move · Wheel dolly — Scene tab only");
+
+    ImGui::Unindent(6.0f);
+    ImGui::Separator();
+
+    // -- ED-7 tab-group state + scene-input gate -------------------------------
+    // The Viewport is a TAB CONTAINER: [Scene] [Script: foo.lua] ... The
+    // Scene tab (preview + picking + gizmos + fly) is live only while the
+    // group selects it — a script tab's selection gates ALL scene input
+    // (the calls live inside the Scene tab's scope below). The selection
+    // and its gate are logged on CHANGES (sandbox verification reads these
+    // lines: script opens into the group, menu/hook switches, gate flips).
+    const bool sceneTabSelected = impl.activeScriptId < 0;
+    const Impl::ScriptTab* activeScript = impl.activeScriptTab();
+    const std::string tabKind = sceneTabSelected
+        ? std::string("scene")
+        : std::format("script '{}'",
+                      activeScript ? activeScript->path.filename().string() : std::string("?"));
+    if (tabKind != impl.lastViewportTabLog) {
+        impl.lastViewportTabLog = tabKind;
+        VLK_LOG_INFO("Editor: viewport tab selected: {} — scene input (picking/gizmo/fly) "
+                     "{}",
+                     tabKind, sceneTabSelected ? "LIVE" : "GATED");
+    }
+    if (!sceneTabSelected)
+        impl.imageHovered = false; // no preview drawn — no hover, no gestures
+
+    if (ImGui::BeginTabBar("ViewportTabs", ImGuiTabBarFlags_None)) {
+        // The Scene tab: preview + gizmos + the picking/fly input surface.
+        // Never closable (p_open = nullptr, no middle-click close).
+        ImGuiTabItemFlags sceneFlags = ImGuiTabItemFlags_NoCloseWithMiddleMouseButton;
+        if (sceneTabSelected)
+            sceneFlags |= ImGuiTabItemFlags_SetSelected;
+        const bool sceneVisible =
+            ImGui::BeginTabItem("Scene", /*p_open=*/nullptr, sceneFlags);
+        // ED-6.4 rule (same fix as the top bar): IsItemClicked is checked
+        // for EVERY tab — BeginTabItem returns FALSE for an unselected tab
+        // on its click frame, so a `if (visible)` gate would swallow clicks.
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+            selectViewportTab(-1);
+        if (sceneVisible) {
+            drawViewportSceneContent();
+            ImGui::EndTabItem();
+        }
+
+        // Script tabs (ED-7): "Script: <file>" as a stable label, the unsaved
+        // dot via ImGuiTabItemFlags_UnsavedDocument, X / middle-click close
+        // (with the shared unsaved prompt), editing surface INSIDE the tab.
+        for (size_t scriptIndex = 0; scriptIndex < impl.scriptTabs.size(); ++scriptIndex) {
+            Impl::ScriptTab& script = impl.scriptTabs[scriptIndex];
+            ImGuiTabItemFlags flags = ImGuiTabItemFlags_None;
+            if (script.dirty)
+                flags |= ImGuiTabItemFlags_UnsavedDocument;
+            if (static_cast<int64_t>(script.id) == impl.activeScriptId)
+                flags |= ImGuiTabItemFlags_SetSelected;
+            bool open = true;
+            const std::string label =
+                std::format("Script: {}", script.path.filename().string());
+            const bool visible = ImGui::BeginTabItem(label.c_str(), &open, flags);
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+                selectViewportTab(static_cast<int>(scriptIndex));
+            if (visible) {
+                // The script editing surface (the ED-4 "Script Editor" window,
+                // now embedded in its tab): source file + Save + state, then
+                // the multiline buffer.
+                ImGui::Indent(6.0f);
+                ImGui::TextDisabled("%s", script.path.string().c_str());
+                ImGui::SameLine();
+                if (ImGui::Button("Save")) {
+                    for (size_t saveIndex = 0; saveIndex < impl.scriptTabs.size();
+                         ++saveIndex) {
+                        if (static_cast<int64_t>(impl.scriptTabs[saveIndex].id) ==
+                            impl.activeScriptId) {
+                            saveScriptTab(saveIndex);
+                            break;
+                        }
+                    }
+                }
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s", script.dirty ? "unsaved changes" : "saved");
+                // Scope note: plain text this milestone (monospace bake +
+                // syntax highlighting are future work); saving does not
+                // hot-reload scripts.
+                ImGui::TextDisabled("plain text · monospace bake: future work · saving "
+                                    "does not hot-reload running LuaScripts (re-read on "
+                                    "scene reload/play)");
+                // The editable buffer: std::string-backed via the resize
+                // callback (the widget grows the string instead of a
+                // fixed-capacity char array).
+                ImGui::InputTextMultiline("##script", script.buffer.data(),
+                                          script.buffer.size() + 1,
+                                          ImVec2(-FLT_MIN, -FLT_MIN),
+                                          ImGuiInputTextFlags_CallbackResize,
+                                          scriptBufferResizeCallback, &script.buffer);
+                if (ImGui::IsItemEdited())
+                    script.dirty = true;
+                ImGui::Unindent(6.0f);
+                ImGui::EndTabItem();
+            }
+            if (!open)
+                requestCloseScriptTab(scriptIndex); // X button or middle-click
+        }
+        ImGui::EndTabBar();
+    } else {
+        // The bar is skipped (collapsed window): nothing is hovered, and the
+        // gated scene content above never ran — keep the gesture state dead.
+        impl.imageHovered = false;
     }
     ImGui::End();
 }
