@@ -676,8 +676,8 @@ UIRect Dialog::layoutParentRect(const UIRect& parentRect) const {
 // close, arrow navigation, item "triggered" signals, dialog modality (a
 // click behind is blocked), Esc-cancel. Inert without the env var. Run:
 //
-//   VLK_UI_MENU_DEBUG=1 \
-//   VLK_EDITOR_BROWSER_DEBUG="open:scenes/ui_demo.scene;wait:600;quit" \
+//   VLK_UI_MENU_DEBUG=1
+//   VLK_EDITOR_BROWSER_DEBUG="open:scenes/ui_demo.scene;wait:600;quit"
 //   ./build/bin/Sandbox
 
 namespace {

@@ -605,8 +605,8 @@ void TextInput::onPaint(UIBatch& batch) {
 namespace {
 
 struct DriverStep {
-    enum class Kind { Click, DoubleClick, Type, Key, Finish } kind;
-    std::string target; // node name (Click/DoubleClick) or text (Type)
+    enum class Kind { Click, DoubleClick, Type, Key, Finish } kind = Kind::Finish;
+    std::string target = {}; // node name (Click/DoubleClick) or text (Type)
     KeyCode key = 0;
     KeyModifier mods = 0;
 };

@@ -2,7 +2,21 @@
 # Valkron engine — shared or static library (VALKRON_STATIC)
 # ---------------------------------------------------------------------------
 
-find_package(Vulkan REQUIRED)
+# Only Vulkan headers are needed: the loader (volk) resolves everything at
+# runtime, so the full SDK is optional. CI runners don't ship one, so fall back
+# to Khronos' Vulkan-Headers when find_package fails.
+find_package(Vulkan QUIET)
+if(NOT Vulkan_FOUND)
+    message(STATUS "Vulkan SDK not found - fetching Vulkan-Headers")
+    include(FetchContent)
+    FetchContent_Declare(
+        vulkanheaders
+        GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+        GIT_TAG        v1.4.369
+    )
+    FetchContent_MakeAvailable(vulkanheaders)
+    set(Vulkan_FOUND TRUE)
+endif()
 
 if(VALKRON_STATIC)
     set(VLK_LIB_TYPE STATIC)
