@@ -83,6 +83,26 @@ public:
     bool hovered = false;
     bool pressed = false;
 
+    // -- Visual richness (UI-3) --------------------------------------------------
+    /// Multiplies this widget's painted alpha (clamped to 0..1 at paint time).
+    /// The paint traversal multiplies it through to children, so a container
+    /// at 0.5 fades its whole subtree. Serialized as "opacity".
+    float opacity = 1.0f;
+
+    /// Duration of the hover/press/focus background color fade, in seconds
+    /// (linear fades only — no tweening). The fade advances in onUpdate
+    /// ticks; widgets painted without ticks snap directly to the resolved
+    /// style color (fade-at-rest == the resolved style). Serialized as
+    /// "hoverFadeSeconds".
+    float hoverFadeSeconds = 0.08f;
+
+    /// Animation hook: called from the tick with the linear blend of the
+    /// in-flight style transition — 0 = the color the fade started from, 1 =
+    /// settled on the current interaction state's color. The default fades
+    /// the painted background (see displayedBackground); subclasses may
+    /// override for custom transitions.
+    virtual void onStyleTransition(float t);
+
     /// Optional per-node PARTIAL style override (UI-2 theming): non-zeroed
     /// fields win over the theme (which itself wins over the member
     /// defaults — see resolvedStyle); zeroed fields inherit. Serialized as a
@@ -148,6 +168,20 @@ public:
 protected:
     void onStart() override;
     void onDestroy() override;
+    void onUpdate(float dt) override;
+
+    /// The background color this widget paints right now: the resolved
+    /// style's state background while no fade is in flight (the fade-at-rest
+    /// contract: equal to the resolved style), otherwise the in-flight
+    /// linear blend produced by onStyleTransition.
+    glm::vec4 displayedBackground(const WidgetStyle& style) const;
+
+    /// Scales `color`'s alpha by the paint traversal's effective opacity (rgb
+    /// untouched — straight-alpha blending).
+    glm::vec4 applyOpacity(const glm::vec4& paintColor) const {
+        return {paintColor.r, paintColor.g, paintColor.b,
+                paintColor.a * paintOpacity_};
+    }
 
     /// The widget's member fields as a complete fallback style — the LAST
     /// resolution layer in resolvedStyle (the pre-theming hardcoded colors).
@@ -155,6 +189,19 @@ protected:
     /// (Button's hover/pressed/focused colors, CheckBox's checked accent,
     /// Slider's track/fill, Label's text color/size).
     virtual WidgetStyle defaultStyle() const;
+
+    // Per-widget animation state for the hover/press fade (see
+    // hoverFadeSeconds / onStyleTransition).
+    glm::vec4 fadeFrom_{0.0f};   ///< color the in-flight fade started from
+    glm::vec4 fadeTo_{0.0f};     ///< target color (the current state's background)
+    float fadeElapsed_ = 1.0f;   ///< seconds since the fade started; >= duration = settled
+    glm::vec4 fadeColor_{0.0f};  ///< the in-flight blend (onStyleTransition output)
+    bool fadeStarted_ = false;   ///< false until the first tick anchored the fade state
+
+    /// Effective opacity for the CURRENT paint pass (the product of this
+    /// widget's opacity and its ancestors'; set by the paintWidgets
+    /// traversal, 1 for direct onPaint calls).
+    float paintOpacity_ = 1.0f;
 
     /// Arranges widget children within `contentRect` (this widget's rect
     /// after layout()). The default runs the anchors+offsets pass: children
@@ -173,7 +220,8 @@ protected:
     virtual void onFocusChanged() {}
 
 private:
-    static void paintWidgetChildren(Node& node, const UIRect& parentRect, UIBatch& batch);
+    static void paintWidgetChildren(Node& node, const UIRect& parentRect, UIBatch& batch,
+                                    float parentOpacity);
 
     EventBus::Connection mouseMoved_;
     EventBus::Connection mousePressed_;
@@ -181,10 +229,16 @@ private:
 };
 
 /// A plain container widget (background color, groups children for layout).
+/// Painting (UI-3): with `styleOverride.texturePath` set (and the batch able
+/// to resolve that texture) the panel renders as a nine-slice brush — 9
+/// quads with `sliceInsets`-sized corners; otherwise it falls back to the
+/// SDF rounded-rect path shared by all widgets.
 class VLK_API Panel final : public WidgetNode {
 public:
     VLK_NODE_TYPE(Panel, "Panel")
     using WidgetNode::WidgetNode;
+
+    void onPaint(UIBatch& batch) override;
 };
 
 /// Clickable button; emits "pressed" on click (mouse or ui_accept focus).

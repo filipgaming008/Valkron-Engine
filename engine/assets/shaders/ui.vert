@@ -11,11 +11,20 @@
 //
 // Vertex layout (UIVertex, 32 bytes, interleaved):
 //   location 0: pos   (vec2)   - pixel space, top-left origin
-//   location 1: uv    (vec2)   - white texel for solid quads, atlas box for glyphs
+//   location 1: uv    (vec2)   - white texel for solid quads, pixel-within-
+//                                rect for SDF quads, atlas box for glyphs
 //   location 2: color (vec4)   - straight (non-premultiplied) RGBA
+//
+// The fragment stage reads the SDF shape + texture-mode state from the same
+// push constant block (identical layout in both stages), pushed per draw run
+// by UIRenderer::record — the SDF params live outside the 32-byte vertex
+// (uniform state, one push per run).
 
 layout(push_constant) uniform Push {
-    mat4 ortho;
+    mat4 ortho;        // vertex: the frame's ortho projection
+    vec4 shape;        // fragment: SDF (width, height, cornerRadius, borderWidth) px
+    vec4 borderColor;  // fragment: SDF ring color (rgba)
+    vec4 flags;        // fragment: x texture mode, y sdf mask mode
 } pc;
 
 layout(location = 0) in vec2 aPos;

@@ -12,7 +12,9 @@ bool WidgetStyle::anySet(const WidgetStyle& style) {
     return isSet(style.background) || isSet(style.backgroundHover) ||
            isSet(style.backgroundPressed) || isSet(style.backgroundFocused) ||
            isSet(style.text) || isSet(style.accent) || isSet(style.fontSize) ||
-           isSet(style.cornerRadius) || isSet(style.borderWidth);
+           isSet(style.cornerRadius) || isSet(style.borderWidth) ||
+           isSet(style.borderColor) || isSet(style.texturePath) ||
+           isSet(style.sliceInsets);
 }
 
 WidgetStyle WidgetStyle::zeroed() {
@@ -26,6 +28,9 @@ WidgetStyle WidgetStyle::zeroed() {
     style.fontSize = 0.0f;
     style.cornerRadius = 0.0f;
     style.borderWidth = 0.0f;
+    style.borderColor = {};
+    style.texturePath.clear();
+    style.sliceInsets = {};
     return style;
 }
 
@@ -49,6 +54,12 @@ WidgetStyle WidgetStyle::blend(const WidgetStyle& base, const WidgetStyle& over)
         out.cornerRadius = over.cornerRadius;
     if (isSet(over.borderWidth))
         out.borderWidth = over.borderWidth;
+    if (isSet(over.borderColor))
+        out.borderColor = over.borderColor;
+    if (isSet(over.texturePath))
+        out.texturePath = over.texturePath;
+    if (isSet(over.sliceInsets))
+        out.sliceInsets = over.sliceInsets;
     return out;
 }
 
@@ -72,6 +83,10 @@ void WidgetStyle::vlkSerialize(Serializer& s) {
     s.field("fontSize", fontSize);
     s.field("cornerRadius", cornerRadius);
     s.field("borderWidth", borderWidth);
+    s.field("borderColor", borderColor);
+    if (s.isSaving() ? !texturePath.empty() : true)
+        s.field("texturePath", texturePath);
+    s.field("sliceInsets", sliceInsets);
 }
 
 // -- Theme ------------------------------------------------------------------------

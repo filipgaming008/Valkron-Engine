@@ -146,6 +146,106 @@
                                         ]
                                     }
                                 ]
+                            },
+                            {
+                                "type": "Panel",
+                                "name": "visuals-panel",
+                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                "offsets": [306.0, -72.0, 706.0, 92.0],
+                                "opacity": 0.95,
+                                "styleOverride": {
+                                    "cornerRadius": 14.0,
+                                    "borderWidth": 2.0,
+                                    "borderColor": [0.42, 0.65, 0.87, 1.0]
+                                },
+                                "children": [
+                                    {
+                                        "type": "Label",
+                                        "name": "visuals-title",
+                                        "anchors": [0.0, 0.0, 1.0, 0.0],
+                                        "offsets": [16.0, 12.0, -16.0, 40.0],
+                                        "text": "SDF panel: corners + ring",
+                                        "fontSize": 20.0,
+                                        "textColor": [0.92, 0.95, 0.99, 1.0]
+                                    },
+                                    {
+                                        "type": "Button",
+                                        "name": "visuals-button",
+                                        "anchors": [0.5, 1.0, 0.5, 1.0],
+                                        "offsets": [-120.0, -64.0, 120.0, -20.0],
+                                        "focusable": true,
+                                        "styleOverride": {
+                                            "cornerRadius": 10.0,
+                                            "borderWidth": 2.0
+                                        },
+                                        "children": [
+                                            {
+                                                "type": "Label",
+                                                "name": "visuals-button-label",
+                                                "anchors": [0.0, 0.0, 1.0, 1.0],
+                                                "offsets": [0.0, 0.0, 0.0, 0.0],
+                                                "text": "Rounded button",
+                                                "fontSize": 18.0,
+                                                "textColor": [1.0, 1.0, 1.0, 1.0]
+                                            }
+                                        ]
+                                    }
+                                ]
+                            },
+                            {
+                                "type": "Panel",
+                                "name": "nineslice-panel",
+                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                "offsets": [306.0, 108.0, 706.0, 236.0],
+                                "styleOverride": {
+                                    "background": [1.0, 1.0, 1.0, 1.0],
+                                    "texturePath": "textures/ui_panel_slice.png",
+                                    "sliceInsets": [16.0, 16.0, 16.0, 16.0]
+                                },
+                                "children": [
+                                    {
+                                        "type": "Label",
+                                        "name": "nineslice-title",
+                                        "anchors": [0.0, 0.0, 1.0, 0.0],
+                                        "offsets": [16.0, 12.0, -16.0, 40.0],
+                                        "text": "Nine-slice panel",
+                                        "fontSize": 20.0,
+                                        "textColor": [0.92, 0.95, 0.99, 1.0]
+                                    },
+                                    {
+                                        "type": "ProgressBar",
+                                        "name": "nineslice-progress",
+                                        "anchors": [0.5, 1.0, 0.5, 1.0],
+                                        "offsets": [-120.0, -48.0, 120.0, -24.0],
+                                        "value": 0.6
+                                    }
+                                ]
+                            },
+                            {
+                                "type": "Panel",
+                                "name": "fade-panel",
+                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                "offsets": [306.0, 252.0, 706.0, 380.0],
+                                "opacity": 0.65,
+                                "hoverFadeSeconds": 0.3,
+                                "children": [
+                                    {
+                                        "type": "Label",
+                                        "name": "fade-title",
+                                        "anchors": [0.0, 0.0, 1.0, 0.0],
+                                        "offsets": [16.0, 12.0, -16.0, 40.0],
+                                        "text": "Opacity 0.65 + slow hover fade",
+                                        "fontSize": 20.0,
+                                        "textColor": [0.92, 0.95, 0.99, 1.0]
+                                    },
+                                    {
+                                        "type": "Button",
+                                        "name": "fade-button",
+                                        "anchors": [0.5, 1.0, 0.5, 1.0],
+                                        "offsets": [-120.0, -60.0, 120.0, -20.0],
+                                        "focusable": true
+                                    }
+                                ]
                             }
                         ]
                     },

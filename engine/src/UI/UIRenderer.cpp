@@ -12,7 +12,10 @@
 #include "vlk/Core/Log.hpp"
 #include "vlk/Render/Renderer.hpp"
 
+#include <stb_image.h>
+
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -34,9 +37,27 @@ constexpr const char* kDefaultFontAsset = "fonts/DejaVuSans.ttf";
 constexpr VkDeviceSize kInitialVertexCapacity = 1u << 20; // 1 MiB
 constexpr VkDeviceSize kVertexCapacityAlign = 4096;
 
-/// Descriptor pool headroom: one set for the white texture plus one per
-/// distinct Font used in a frame (labels with custom fonts).
-constexpr uint32_t kMaxDescriptorSets = 16;
+/// Descriptor pool headroom: the white texture, one set per distinct Font,
+/// and one per distinct UI texture (nine-slice panels).
+constexpr uint32_t kMaxDescriptorSets = 32;
+
+/// Push constants shared by both UI stages: the ortho matrix (vertex) plus
+/// the SDF/texture state of the CURRENT draw run (fragment). One push per
+/// draw run — SDF shape params live OUTSIDE the 32-byte vertex (see
+/// UIBatch::addSdfQuad).
+///   shape      = (width, height, cornerRadius, borderWidth) px; shape.x == 0
+///                marks a plain textured quad (no SDF shaping).
+///   borderColor = the SDF ring color (rgba).
+///   flags      = x: texture mode (0 = .r coverage — white/font atlases,
+///                1 = full RGBA texture — nine-slice),
+///                y: sdf mask (0 = filled, 1 = border ring only).
+struct UiPushConstants {
+    glm::mat4 ortho;
+    glm::vec4 shape;
+    glm::vec4 borderColor;
+    glm::vec4 flags;
+};
+static_assert(sizeof(UiPushConstants) == 112, "UI push constants must be 112 bytes");
 
 VkDeviceSize alignCapacity(VkDeviceSize bytes) {
     return (bytes + kVertexCapacityAlign - 1) / kVertexCapacityAlign * kVertexCapacityAlign;
@@ -147,10 +168,34 @@ struct UIRenderer::Impl {
         Font* font = nullptr;
         uint32_t start = 0;  // index into `glyphs`
         uint32_t count = 0;  // vertex count (6 per glyph)
+        uint64_t seq = 0;    // append order (interleaves the draw kinds)
+    };
+    /// One contiguous SDF state (shape + border color + mask mode) in the
+    /// quad stream: a draw pushes these per run (uniform-style state outside
+    /// the 32-byte vertex — one draw per distinct state, at most one per
+    /// shaped quad).
+    struct QuadRun {
+        uint32_t start = 0;   // first vertex index (into `quads`)
+        uint32_t count = 0;   // vertex count
+        glm::vec4 shape{};    // (w, h, cornerRadius, borderWidth) px
+        glm::vec4 border{};   // ring color
+        uint32_t ringOnly = 0; // 1 = border band only
+        uint64_t seq = 0;     // append order (interleaves the draw kinds)
+    };
+    /// Contiguous quads sampling one RGBA texture (nine-slice cells).
+    struct TextureRun {
+        uint32_t start = 0;
+        uint32_t count = 0;
+        std::string texture; // asset path (key into `textures`)
+        uint64_t seq = 0;
     };
     std::vector<UIVertex> quads;
     std::vector<UIVertex> glyphs;
     std::vector<GlyphRun> runs;
+    std::vector<QuadRun> quadRuns;
+    std::vector<UIVertex> texQuads;
+    std::vector<TextureRun> texRuns;
+    uint64_t runSeq_ = 0; // run ordering counter (reset per frame)
     glm::mat4 ortho{1.0f};
     /// True between buildFrame() and record(): record() draws exactly the
     /// batch of the most recent buildFrame.
@@ -158,6 +203,15 @@ struct UIRenderer::Impl {
     /// Ring slice the current buildFrame wrote and the next record() draws;
     /// advanced by record().
     uint32_t sliceCursor = 0;
+
+    /// A nine-slice texture resolved through the renderer's texture registry
+    /// (GPU view + sampler wrapped into our descriptor set) — UI-3.
+    struct TextureGpu {
+        glm::vec2 size{0.0f};
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint32_t generation = 0; // texture-store epoch the set was wrapped for
+    };
+    std::unordered_map<std::string, TextureGpu> textures;
 
     ~Impl() { destroyGpuObjects(); }
 
@@ -171,6 +225,17 @@ struct UIRenderer::Impl {
     bool ensureVertexCapacity(VkDeviceSize neededBytesPerFrame);
     FontGpu* ensureFontGpu(Font* font);
     void refreshPipelineRuntime();
+
+    /// Opens/extends a quad run: consecutive quads with the same SDF state
+    /// coalesce into one draw.
+    void appendQuadRun(std::array<UIVertex, 6> quad, const glm::vec4& shape,
+                       const glm::vec4& border, bool ringOnly);
+    /// Opens/extends a texture run keyed by the asset path. The texture must
+    /// already be resolved (ensureTexture).
+    void appendTextureQuad(std::string_view assetPath, std::array<UIVertex, 6> quad);
+    /// Lazily resolves a nine-slice texture through the renderer's registry;
+    /// returns its pixel size ({0,0} = unavailable).
+    glm::vec2 ensureTexture(std::string_view assetPath);
 
     /// Lazily bakes + returns the shared default font.
     Font* defaultFont() {
@@ -221,7 +286,21 @@ struct UIRenderer::Impl::FrameBatch final : UIBatch {
     explicit FrameBatch(Impl& target) : impl(target) {}
 
     void addQuad(std::array<UIVertex, 6> quad) override {
-        impl.quads.insert(impl.quads.end(), quad.begin(), quad.end());
+        impl.appendQuadRun(std::move(quad), glm::vec4(0.0f), glm::vec4(0.0f), false);
+    }
+
+    void addSdfQuad(std::array<UIVertex, 6> quad, const glm::vec4& shape,
+                    const glm::vec4& borderColor, bool ringOnly) override {
+        impl.appendQuadRun(std::move(quad), shape, borderColor, ringOnly);
+    }
+
+    glm::vec2 textureSize(std::string_view assetPath) override {
+        return impl.ensureTexture(assetPath);
+    }
+
+    void addTextureQuad(std::string_view assetPath,
+                        std::array<UIVertex, 6> quad) override {
+        impl.appendTextureQuad(assetPath, std::move(quad));
     }
 
     void addGlyphRun(Font& font, std::span<const UIVertex> vertices) override {
@@ -232,7 +311,7 @@ struct UIRenderer::Impl::FrameBatch final : UIBatch {
         } else {
             impl.runs.push_back(
                 {&font, static_cast<uint32_t>(impl.glyphs.size()),
-                 static_cast<uint32_t>(vertices.size())});
+                 static_cast<uint32_t>(vertices.size()), impl.runSeq_++});
         }
         impl.glyphs.insert(impl.glyphs.end(), vertices.begin(), vertices.end());
     }
@@ -640,6 +719,85 @@ UIRenderer::Impl::FontGpu* UIRenderer::Impl::ensureFontGpu(Font* font) {
     return &fonts.at(font);
 }
 
+// -- Run management (UI-3) --------------------------------------------------------------
+
+void UIRenderer::Impl::appendQuadRun(std::array<UIVertex, 6> quad, const glm::vec4& shape,
+                                     const glm::vec4& border, const bool ringOnly) {
+    const uint32_t start = static_cast<uint32_t>(quads.size());
+    quads.insert(quads.end(), quad.begin(), quad.end());
+
+    if (!quadRuns.empty()) {
+        QuadRun& run = quadRuns.back();
+        if (run.shape == shape && run.border == border &&
+            run.ringOnly == (ringOnly ? 1u : 0u)) {
+            run.count += 6;
+            return;
+        }
+    }
+    quadRuns.push_back({start, 6, shape, border, ringOnly ? 1u : 0u, runSeq_++});
+}
+
+void UIRenderer::Impl::appendTextureQuad(std::string_view assetPath,
+                                         std::array<UIVertex, 6> quad) {
+    const uint32_t start = static_cast<uint32_t>(texQuads.size());
+    texQuads.insert(texQuads.end(), quad.begin(), quad.end());
+
+    if (!texRuns.empty() && texRuns.back().texture == assetPath) {
+        texRuns.back().count += 6;
+        return;
+    }
+    texRuns.push_back({start, 6, std::string(assetPath), runSeq_++});
+}
+
+/// Lazily resolves a nine-slice texture: the facade's texture registry loads
+/// + caches the asset by path (the same texture materials sample); we wrap
+/// its view/sampler into one of our descriptor sets and remember the pixel
+/// size (read from the file header — the registry does not track extents).
+/// A missing/undecodable asset caches a zero size (panels fall back to the
+/// SDF path) so a bad path warns once, not per frame.
+glm::vec2 UIRenderer::Impl::ensureTexture(std::string_view assetPath) {
+    Renderer::OffscreenViewInfo info{};
+    if (renderer == nullptr || !renderer->getTextureView(assetPath, info) ||
+        info.imageView == nullptr || info.sampler == nullptr)
+        return {0.0f, 0.0f};
+
+    const std::string key(assetPath);
+    if (const auto found = textures.find(key); found != textures.end()) {
+        if (found->second.generation == info.generation)
+            return found->second.size;
+        // The registry invalidated + reloaded the asset (hot swap): re-wrap.
+        vkFreeDescriptorSets(device, descriptorPool, 1, &found->second.set);
+        textures.erase(found);
+    }
+
+    // Texture pixel size from the file header (stb_image's info path — the
+    // full decode happened inside the registry).
+    const std::filesystem::path candidate(assetPath);
+    const std::filesystem::path resolved = candidate.is_absolute() ||
+                                                   fs::fileExists(fs::normalized(assetPath))
+                                               ? candidate
+                                               : fs::Paths::assetPath(fs::normalized(assetPath));
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    if (!stbi_info(resolved.string().c_str(), &width, &height, &channels)) {
+        VLK_LOG_WARN("UIRenderer: nine-slice texture '{}' unreadable; panels fall back "
+                     "to the SDF path",
+                     resolved.string());
+        textures.emplace(key, TextureGpu{{0.0f, 0.0f}, VK_NULL_HANDLE, info.generation});
+        return {0.0f, 0.0f};
+    }
+
+    TextureGpu gpu{};
+    gpu.size = {static_cast<float>(width), static_cast<float>(height)};
+    gpu.generation = info.generation;
+    gpu.set = allocateDescriptorSet();
+    writeSamplerDescriptor(gpu.set, static_cast<VkImageView>(info.imageView),
+                           static_cast<VkSampler>(info.sampler));
+    textures.emplace(key, gpu);
+    return gpu.size;
+}
+
 // -- Teardown ---------------------------------------------------------------------------
 
 void UIRenderer::Impl::destroyGpuObjects() {
@@ -659,10 +817,12 @@ void UIRenderer::Impl::destroyGpuObjects() {
         pipelineLayout = VK_NULL_HANDLE;
     }
     if (descriptorPool != VK_NULL_HANDLE) {
-        // Descriptor sets (white + per-font) die with the pool.
+        // Descriptor sets (white + per-font + per-UI-texture) die with the
+        // pool.
         vkDestroyDescriptorPool(device, descriptorPool, nullptr);
         descriptorPool = VK_NULL_HANDLE;
         whiteSet = VK_NULL_HANDLE;
+        textures.clear(); // the wrapped registry sets are gone with the pool
     }
     if (setLayout != VK_NULL_HANDLE) {
         vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
@@ -721,6 +881,27 @@ void UIBatch::addRect(const UIRect& rect, const glm::vec4& color) {
     const glm::vec2 bl{rect.x, rect.y + rect.height};
     addQuad({UIVertex{tl, uv, color}, UIVertex{tr, uv, color}, UIVertex{br, uv, color},
              UIVertex{tl, uv, color}, UIVertex{br, uv, color}, UIVertex{bl, uv, color}});
+}
+
+void UIBatch::addSdfRect(const UIRect& rect, const glm::vec4& color, const glm::vec4& shape,
+                         const glm::vec4& borderColor, const bool ringOnly) {
+    if (rect.width <= 0.0f || rect.height <= 0.0f)
+        return;
+    // SDF quads repurpose the uv as the pixel position within the rect (the
+    // fragment stage reconstructs the signed distance from it + the pushed
+    // shape); the white texture is clamped-to-edge so any uv samples white.
+    const glm::vec2 tlPos{rect.x, rect.y};
+    const glm::vec2 trPos{rect.x + rect.width, rect.y};
+    const glm::vec2 brPos{rect.x + rect.width, rect.y + rect.height};
+    const glm::vec2 blPos{rect.x, rect.y + rect.height};
+    const glm::vec2 tlUv{0.0f, 0.0f};
+    const glm::vec2 trUv{rect.width, 0.0f};
+    const glm::vec2 brUv{rect.width, rect.height};
+    const glm::vec2 blUv{0.0f, rect.height};
+    addSdfQuad({UIVertex{tlPos, tlUv, color}, UIVertex{trPos, trUv, color},
+                UIVertex{brPos, brUv, color}, UIVertex{tlPos, tlUv, color},
+                UIVertex{brPos, brUv, color}, UIVertex{blPos, blUv, color}},
+               shape, borderColor, ringOnly);
 }
 
 void UIBatch::addText(Font& font, const std::string_view text, const glm::vec2 topLeft,
@@ -813,11 +994,12 @@ bool UIRenderer::init(Renderer& renderer) {
     VLK_VK_CHECK(vkCreateDescriptorPool(impl->device, &poolInfo, nullptr,
                                         &impl->descriptorPool));
 
-    // Pipeline layout: the sampler set + the 64-byte ortho push constant.
+    // Pipeline layout: the sampler set + the push constants (ortho for the
+    // vertex stage; SDF shape/border/texture-mode state for the fragment).
     VkPushConstantRange pushRange{};
-    pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pushRange.offset = 0;
-    pushRange.size = sizeof(glm::mat4);
+    pushRange.size = sizeof(UiPushConstants);
 
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -944,6 +1126,10 @@ void UIRenderer::buildFrame(Node& widgetRoot, const glm::vec2 framebufferSize) {
     impl.quads.clear();
     impl.glyphs.clear();
     impl.runs.clear();
+    impl.quadRuns.clear();
+    impl.texQuads.clear();
+    impl.texRuns.clear();
+    impl.runSeq_ = 0;
 
     // Top-left origin ortho: glm::ortho maps the BOTTOM edge to NDC -1, so
     // with bottom=0/top=h, UI y=0 lands at NDC -1 — the top of a Vulkan
@@ -955,7 +1141,7 @@ void UIRenderer::buildFrame(Node& widgetRoot, const glm::vec2 framebufferSize) {
     Impl::FrameBatch batch{impl};
     WidgetNode::paintWidgets(widgetRoot, framebufferSize, batch);
 
-    const size_t totalVertices = impl.quads.size() + impl.glyphs.size();
+    const size_t totalVertices = impl.quads.size() + impl.glyphs.size() + impl.texQuads.size();
     if (totalVertices == 0)
         return;
 
@@ -969,7 +1155,9 @@ void UIRenderer::buildFrame(Node& widgetRoot, const glm::vec2 framebufferSize) {
     impl.ensureVertexCapacity(neededBytes);
     impl.pendingFrame = true;
 
-    // Write this frame's batch into the ring slice record() will draw.
+    // Write this frame's batch into the ring slice record() will draw: quads
+    // first, then glyph runs, then texture quads (record() draws them by run
+    // sequence, so the memory layout does not affect z-ordering).
     const VkDeviceSize sliceOffset =
         static_cast<VkDeviceSize>(impl.sliceCursor) * impl.vertices.capacityPerFrame;
     auto* vertexDst =
@@ -979,6 +1167,9 @@ void UIRenderer::buildFrame(Node& widgetRoot, const glm::vec2 framebufferSize) {
     if (!impl.glyphs.empty())
         std::memcpy(vertexDst + impl.quads.size(), impl.glyphs.data(),
                     impl.glyphs.size() * sizeof(UIVertex));
+    if (!impl.texQuads.empty())
+        std::memcpy(vertexDst + impl.quads.size() + impl.glyphs.size(), impl.texQuads.data(),
+                    impl.texQuads.size() * sizeof(UIVertex));
 
     const VkDeviceSize flushSize = std::min(alignCapacity(neededBytes),
                                             impl.vertices.capacityPerFrame);
@@ -1005,7 +1196,8 @@ void UIRenderer::record(void* commandBufferNative) {
 
     const uint32_t quadVertices = static_cast<uint32_t>(impl.quads.size());
     const uint32_t glyphVertices = static_cast<uint32_t>(impl.glyphs.size());
-    if (quadVertices + glyphVertices == 0)
+    const uint32_t texVertices = static_cast<uint32_t>(impl.texQuads.size());
+    if (quadVertices + glyphVertices + texVertices == 0)
         return;
 
     // The final pass may have been rebuilt since the pipeline was made.
@@ -1015,28 +1207,75 @@ void UIRenderer::record(void* commandBufferNative) {
 
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, impl.pipeline);
 
-    const glm::mat4 ortho = impl.ortho;
-    vkCmdPushConstants(commandBuffer, impl.pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT, 0,
-                       sizeof(glm::mat4), &ortho);
-
     const VkBuffer vertexBuffer = impl.vertices.buffer;
     const VkDeviceSize sliceOffset =
         static_cast<VkDeviceSize>(impl.sliceCursor) * impl.vertices.capacityPerFrame;
     vkCmdBindVertexBuffers(commandBuffer, 0, 1, &vertexBuffer, &sliceOffset);
 
-    // 1. Solid quads against the white texture.
-    if (quadVertices > 0) {
-        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                impl.pipelineLayout, 0, 1, &impl.whiteSet, 0, nullptr);
-        vkCmdDraw(commandBuffer, quadVertices, 1, 0, 0);
-    }
+    const uint32_t glyphOffset = quadVertices;
+    const uint32_t texOffset = quadVertices + glyphVertices;
 
-    // 2. Glyph runs, each against its font's atlas.
-    for (const Impl::GlyphRun& run : impl.runs) {
-        if (const auto found = impl.fonts.find(run.font); found != impl.fonts.end()) {
+    // Draw kinds interleave in APPEND order (run seq) so tree-order painting
+    // z-layers correctly across quads, text, and nine-slice textures.
+    struct DrawSlice {
+        uint64_t seq;
+        int kind; // 0 = quad run, 1 = glyph run, 2 = texture run
+        uint32_t index;
+    };
+    std::vector<DrawSlice> slices;
+    slices.reserve(impl.quadRuns.size() + impl.runs.size() + impl.texRuns.size());
+    for (uint32_t i = 0; i < impl.quadRuns.size(); ++i)
+        slices.push_back({impl.quadRuns[i].seq, 0, i});
+    for (uint32_t i = 0; i < impl.runs.size(); ++i)
+        slices.push_back({impl.runs[i].seq, 1, i});
+    for (uint32_t i = 0; i < impl.texRuns.size(); ++i)
+        slices.push_back({impl.texRuns[i].seq, 2, i});
+    std::sort(slices.begin(), slices.end(),
+              [](const DrawSlice& a, const DrawSlice& b) { return a.seq < b.seq; });
+
+    const auto push = [&](const glm::vec4& shape, const glm::vec4& border,
+                          const glm::vec2 flags) {
+        const UiPushConstants constants{impl.ortho, shape, border, {flags.x, flags.y, 0.0f, 0.0f}};
+        vkCmdPushConstants(commandBuffer, impl.pipelineLayout,
+                           VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof(UiPushConstants), &constants);
+    };
+
+    for (const DrawSlice& slice : slices) {
+        switch (slice.kind) {
+        case 0: {
+            const Impl::QuadRun& run = impl.quadRuns[slice.index];
+            push(run.shape, run.border, {0.0f, run.ringOnly != 0 ? 1.0f : 0.0f});
             vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                    impl.pipelineLayout, 0, 1, &found->second.set, 0, nullptr);
-            vkCmdDraw(commandBuffer, run.count, 1, quadVertices + run.start, 0);
+                                    impl.pipelineLayout, 0, 1, &impl.whiteSet, 0, nullptr);
+            vkCmdDraw(commandBuffer, run.count, 1, run.start, 0);
+            break;
+        }
+        case 1: {
+            const Impl::GlyphRun& run = impl.runs[slice.index];
+            if (const auto found = impl.fonts.find(run.font); found != impl.fonts.end()) {
+                push(glm::vec4(0.0f), glm::vec4(0.0f), {0.0f, 0.0f}); // .r coverage
+                vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        impl.pipelineLayout, 0, 1, &found->second.set, 0,
+                                        nullptr);
+                vkCmdDraw(commandBuffer, run.count, 1, glyphOffset + run.start, 0);
+            }
+            break;
+        }
+        case 2: {
+            const Impl::TextureRun& run = impl.texRuns[slice.index];
+            if (const auto found = impl.textures.find(run.texture);
+                found != impl.textures.end() && found->second.set != VK_NULL_HANDLE) {
+                push(glm::vec4(0.0f), glm::vec4(0.0f), {1.0f, 0.0f}); // RGBA texture
+                vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        impl.pipelineLayout, 0, 1, &found->second.set, 0,
+                                        nullptr);
+                vkCmdDraw(commandBuffer, run.count, 1, texOffset + run.start, 0);
+            }
+            break;
+        }
+        default:
+            break;
         }
     }
 

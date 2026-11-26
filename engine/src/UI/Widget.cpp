@@ -5,9 +5,11 @@
 #include "vlk/Event/EventBus.hpp"
 #include "vlk/Event/EngineEvents.hpp"
 #include "vlk/Serialize/Serialize.hpp"
+#include "vlk/UI/NineSlice.hpp"
 #include "vlk/UI/UIRenderer.hpp"
 
 #include <algorithm>
+#include <vector>
 
 namespace vlk {
 
@@ -98,6 +100,8 @@ void WidgetNode::vlkSerializeWidget(Serializer& s) {
     s.field("color", color);
     s.field("visible", visible);
     s.field("focusable", focusable);
+    s.field("opacity", opacity);
+    s.field("hoverFadeSeconds", hoverFadeSeconds);
 
     SerializeNode& raw = s.raw();
     if (s.isSaving()) {
@@ -125,9 +129,13 @@ void WidgetNode::vlkSerializeWidget(Serializer& s) {
             writeColor("backgroundFocused", styleOverride->backgroundFocused);
             writeColor("textColor", styleOverride->text);
             writeColor("accent", styleOverride->accent);
+            writeColor("borderColor", styleOverride->borderColor);
+            writeColor("sliceInsets", styleOverride->sliceInsets);
             writeScalar("fontSize", styleOverride->fontSize);
             writeScalar("cornerRadius", styleOverride->cornerRadius);
             writeScalar("borderWidth", styleOverride->borderWidth);
+            if (!styleOverride->texturePath.empty())
+                overSerializer.field("texturePath", styleOverride->texturePath);
         }
     } else {
         if (const SerializeNode* themeNode = raw.find("theme");
@@ -168,15 +176,83 @@ WidgetStyle WidgetNode::resolvedStyle(const Theme& theme) const {
     return resolved;
 }
 
+// -- Animation (UI-3 visual richness) ---------------------------------------------
+
+void WidgetNode::onUpdate(float dt) {
+    const WidgetStyle style = resolvedStyle(UIRenderer::get().theme());
+    if (!fadeStarted_) {
+        // First tick: anchor the fade state at the at-rest color — the color
+        // the widget shows before any interaction (state flips may already
+        // have happened; they fade FROM this).
+        fadeTo_ = style.stateBackground(false, false, false);
+        fadeStarted_ = true;
+    }
+    // Lazy retarget: the interaction state can flip anywhere (event
+    // subscriptions, tests, scripts) — the tick notices the changed state
+    // color and (re)starts the linear fade, leaving from the color currently
+    // shown: the state being left when settled, the in-flight blend
+    // otherwise (so mid-fade flips continue smoothly).
+    const glm::vec4 target = style.stateBackground(hovered, pressed, focused);
+    if (target != fadeTo_) {
+        fadeFrom_ = fadeElapsed_ >= hoverFadeSeconds ? fadeTo_ : fadeColor_;
+        fadeTo_ = target;
+        fadeElapsed_ = 0.0f;
+    }
+    if (fadeElapsed_ < hoverFadeSeconds) {
+        fadeElapsed_ += dt;
+        const float t = std::clamp(fadeElapsed_ / hoverFadeSeconds, 0.0f, 1.0f);
+        onStyleTransition(t);
+    }
+}
+
+void WidgetNode::onStyleTransition(float t) {
+    fadeColor_ = glm::mix(fadeFrom_, fadeTo_, t);
+}
+
+glm::vec4 WidgetNode::displayedBackground(const WidgetStyle& style) const {
+    const glm::vec4 target = style.stateBackground(hovered, pressed, focused);
+    // Settled, never ticked, or a state flip that no tick has seen yet: the
+    // painted color IS the resolved style's — bitwise, so theme-driven tests
+    // see exact colors. Only an in-flight fade blends.
+    if (!fadeStarted_ || target != fadeTo_ || fadeElapsed_ >= hoverFadeSeconds)
+        return target;
+    return fadeColor_;
+}
+
 // -- Painting (milestone D) -----------------------------------------------------
 
-/// Default visuals: one quad covering the widget rect with the resolved
-/// style's state background (theme-driven; the member `color` is the last
-/// fallback layer). The uv points at the center of the batch's white texture
-/// so the fragment coverage is 1 and the color passes through unmodified.
+namespace {
+
+/// The (width, height, cornerRadius, borderWidth) SDF shape pushed with the
+/// widget's quads (UI-3): radius/border clamped to the rect so degenerate
+/// sizes render sane.
+glm::vec4 sdfShape(const UIRect& rect, const WidgetStyle& style) {
+    const float minHalf = 0.5f * std::min(rect.width, rect.height);
+    const float radius = std::clamp(style.cornerRadius, 0.0f, minHalf);
+    const float border = std::clamp(style.borderWidth, 0.0f, std::max(0.0f, minHalf - 1.0f));
+    return {rect.width, rect.height, radius, border};
+}
+
+/// The ring color: the authored style borderColor, or derived from the fill
+/// (55% — the classic darker-edge look, matching the pre-UI-3 Button ring).
+glm::vec4 sdfBorderColor(const WidgetStyle& style, const glm::vec4& fill) {
+    if (WidgetStyle::isSet(style.borderColor))
+        return style.borderColor;
+    return {fill.r * 0.55f, fill.g * 0.55f, fill.b * 0.55f, fill.a};
+}
+
+} // namespace
+
+/// Default visuals: one SDF-shaped quad covering the widget rect with the
+/// displayed (fade-aware) state background — rounded corners + an optional
+/// border ring from the resolved style's cornerRadius/borderWidth (flat when
+/// both are zero). The uv carries the pixel position within the rect for the
+/// fragment-stage SDF.
 void WidgetNode::onPaint(UIBatch& batch) {
     const WidgetStyle style = resolvedStyle(UIRenderer::get().theme());
-    batch.addRect(rect, style.stateBackground(hovered, pressed, focused));
+    const glm::vec4 fill = displayedBackground(style);
+    batch.addSdfRect(rect, applyOpacity(fill), sdfShape(rect, style),
+                     applyOpacity(sdfBorderColor(style, fill)));
 }
 
 void WidgetNode::paintWidgets(Node& widgetRoot, const glm::vec2 framebufferSize,
@@ -185,12 +261,16 @@ void WidgetNode::paintWidgets(Node& widgetRoot, const glm::vec2 framebufferSize,
 
     if (auto* rootWidget = dynamic_cast<WidgetNode*>(&widgetRoot)) {
         rootWidget->layout(screen);
-        if (rootWidget->visible)
+        if (rootWidget->visible) {
+            rootWidget->paintOpacity_ =
+                std::clamp(rootWidget->opacity, 0.0f, 1.0f);
             rootWidget->onPaint(batch);
-        paintWidgetChildren(*rootWidget, rootWidget->rect, batch);
+        }
+        paintWidgetChildren(*rootWidget, rootWidget->rect, batch,
+                            rootWidget->paintOpacity_);
         return;
     }
-    paintWidgetChildren(widgetRoot, screen, batch);
+    paintWidgetChildren(widgetRoot, screen, batch, 1.0f);
 }
 
 /// Recursive helper: lays out the direct widget children of `node` against
@@ -202,7 +282,11 @@ void WidgetNode::paintWidgets(Node& widgetRoot, const glm::vec2 framebufferSize,
 /// children themselves inside their own layout pass (child anchors are
 /// ignored), and re-running the anchor layout here would clobber the
 /// arranged rects.
-void WidgetNode::paintWidgetChildren(Node& node, const UIRect& parentRect, UIBatch& batch) {
+///
+/// `parentOpacity` accumulates the ancestors' opacity (UI-3): each widget's
+/// effective opacity is its own clamped opacity times the parent's.
+void WidgetNode::paintWidgetChildren(Node& node, const UIRect& parentRect, UIBatch& batch,
+                                     const float parentOpacity) {
     const auto* nodeWidget = dynamic_cast<const WidgetNode*>(&node);
     const bool parentArrangesChildren = nodeWidget != nullptr && nodeWidget->positionsChildren();
 
@@ -214,27 +298,67 @@ void WidgetNode::paintWidgetChildren(Node& node, const UIRect& parentRect, UIBat
                 // ancestors skip layout (non-widget containers).
                 if (!parentArrangesChildren)
                     widget->layout(parentRect);
-                if (widget->visible)
+                if (widget->visible) {
+                    widget->paintOpacity_ =
+                        parentOpacity * std::clamp(widget->opacity, 0.0f, 1.0f);
                     widget->onPaint(batch);
-                paintWidgetChildren(*widget, widget->rect, batch);
+                }
+                paintWidgetChildren(*widget, widget->rect, batch, widget->paintOpacity_);
             } else {
-                paintWidgetChildren(child, parentRect, batch);
+                paintWidgetChildren(child, parentRect, batch, parentOpacity);
             }
         },
         /*recursive=*/false);
 }
 
+void Panel::onPaint(UIBatch& batch) {
+    const WidgetStyle style = resolvedStyle(UIRenderer::get().theme());
+    if (!style.texturePath.empty()) {
+        // Nine-slice: the batch resolves the texture (pixel size + a
+        // descriptor); an unavailable texture (missing asset, headless sink)
+        // falls through to the SDF rounded rect.
+        const glm::vec2 texSize = batch.textureSize(style.texturePath);
+        if (texSize.x > 0.0f && texSize.y > 0.0f) {
+            const glm::vec4 fill = displayedBackground(style);
+            const glm::vec4 insets = WidgetStyle::isSet(style.sliceInsets)
+                ? style.sliceInsets
+                : glm::vec4(12.0f, 12.0f, 12.0f, 12.0f);
+            std::vector<UIVertex> quads;
+            const NineSliceBrush brush{style.texturePath, insets};
+            brush.appendQuads(rect, texSize, applyOpacity(fill), quads);
+            for (size_t i = 0; i + 5 < quads.size(); i += 6)
+                batch.addTextureQuad(style.texturePath,
+                                     {quads[i], quads[i + 1], quads[i + 2], quads[i + 3],
+                                      quads[i + 4], quads[i + 5]});
+            return;
+        }
+    }
+    WidgetNode::onPaint(batch);
+}
+
 void Button::onPaint(UIBatch& batch) {
     const WidgetStyle style = resolvedStyle(UIRenderer::get().theme());
-    const glm::vec4 fill = style.stateBackground(hovered, pressed, focused);
-    // 2px darker border, then the state-driven fill. UI-3's SDF path replaces
-    // this pair with style.cornerRadius/borderWidth + a real border color.
-    batch.addRect(rect, glm::vec4(fill.r * 0.55f, fill.g * 0.55f, fill.b * 0.55f, fill.a));
-    constexpr float border = 2.0f;
-    if (rect.width > border * 2.0f && rect.height > border * 2.0f)
-        batch.addRect(UIRect{rect.x + border, rect.y + border, rect.width - border * 2.0f,
-                             rect.height - border * 2.0f},
-                      fill);
+    const glm::vec4 fill = displayedBackground(style);
+    const glm::vec4 border = applyOpacity(sdfBorderColor(style, fill));
+    const glm::vec4 shape = sdfShape(rect, style);
+    // Ring quad (masked to the border band by the SDF shader; the ring color
+    // is the quad's own color), then the fill inset by the border width with
+    // the correspondingly smaller radius.
+    batch.addSdfRect(rect, border, shape, border, /*ringOnly=*/true);
+    const float bw = shape.w;
+    if (bw > 0.0f && rect.width > bw * 2.0f && rect.height > bw * 2.0f) {
+        const UIRect inner{rect.x + bw, rect.y + bw, rect.width - bw * 2.0f,
+                           rect.height - bw * 2.0f};
+        const WidgetStyle innerStyle = [&] {
+            WidgetStyle s = style;
+            s.cornerRadius = std::max(0.0f, shape.z - bw);
+            s.borderWidth = 0.0f;
+            return s;
+        }();
+        batch.addSdfRect(inner, applyOpacity(fill), sdfShape(inner, innerStyle), border);
+    } else {
+        batch.addSdfRect(rect, applyOpacity(fill), shape, border);
+    }
 }
 
 WidgetStyle Button::defaultStyle() const {
@@ -243,24 +367,30 @@ WidgetStyle Button::defaultStyle() const {
     style.backgroundHover = hoverColor;
     style.backgroundPressed = pressedColor;
     style.backgroundFocused = hoverColor; // focused reads as hovered (updateColor parity)
+    style.borderWidth = 2.0f;             // the stock ring (SDF-shaped since UI-3)
     return style;
 }
 
 void CheckBox::onPaint(UIBatch& batch) {
     const WidgetStyle style = resolvedStyle(UIRenderer::get().theme());
-    // The checked box fill is the style's accent; unchecked paints the state
-    // background (themed hover/press states apply while unchecked).
-    batch.addRect(rect, checked ? style.accent
-                                : style.stateBackground(hovered, pressed, focused));
+    // The checked box fill is the style's accent; unchecked paints the (fade
+    // aware) state background (themed hover/press states apply while
+    // unchecked).
+    const glm::vec4 fill =
+        checked ? style.accent : displayedBackground(style);
+    const glm::vec4 shape = sdfShape(rect, style);
+    batch.addSdfRect(rect, applyOpacity(fill), shape,
+                     applyOpacity(sdfBorderColor(style, fill)));
     if (!checked)
         return;
     // Inner check mark, inset ~25% from the box edges, in the style's text
     // color.
     const float insetX = rect.width * 0.25f;
     const float insetY = rect.height * 0.25f;
-    batch.addRect(UIRect{rect.x + insetX, rect.y + insetY, rect.width - insetX * 2.0f,
-                         rect.height - insetY * 2.0f},
-                  style.text);
+    const UIRect markRect{rect.x + insetX, rect.y + insetY, rect.width - insetX * 2.0f,
+                          rect.height - insetY * 2.0f};
+    batch.addSdfRect(markRect, applyOpacity(style.text), sdfShape(markRect, style),
+                     glm::vec4(0.0f));
 }
 
 WidgetStyle CheckBox::defaultStyle() const {
@@ -273,14 +403,21 @@ WidgetStyle CheckBox::defaultStyle() const {
 
 void Slider::onPaint(UIBatch& batch) {
     const WidgetStyle style = resolvedStyle(UIRenderer::get().theme());
+    const glm::vec4 shape = sdfShape(rect, style);
+    const glm::vec4 track = displayedBackground(style);
 
-    // Track: the state background (themed hover/press apply; the member
-    // default leaves them unset so the stock look has no state reaction).
-    batch.addRect(rect, style.stateBackground(hovered, pressed, focused));
+    // Track: the (fade aware) state background (themed hover/press apply;
+    // the member default leaves them unset so the stock look has no state
+    // reaction).
+    batch.addSdfRect(rect, applyOpacity(track), shape,
+                     applyOpacity(sdfBorderColor(style, track)));
 
     const float fillWidth = rect.width * value;
-    if (fillWidth > 0.0f)
-        batch.addRect(UIRect{rect.x, rect.y, fillWidth, rect.height}, style.accent);
+    if (fillWidth > 0.0f) {
+        const UIRect fillRect{rect.x, rect.y, fillWidth, rect.height};
+        batch.addSdfRect(fillRect, applyOpacity(style.accent), sdfShape(fillRect, style),
+                         glm::vec4(0.0f));
+    }
 
     // Thumb: a half-height square centered on the fill's leading edge, in the
     // style's text color.
@@ -288,7 +425,9 @@ void Slider::onPaint(UIBatch& batch) {
     if (rect.width > thumbWidth) {
         const float thumbX = std::clamp(rect.x + fillWidth - thumbWidth * 0.5f, rect.x,
                                         rect.x + rect.width - thumbWidth);
-        batch.addRect(UIRect{thumbX, rect.y, thumbWidth, rect.height}, style.text);
+        const UIRect thumbRect{thumbX, rect.y, thumbWidth, rect.height};
+        batch.addSdfRect(thumbRect, applyOpacity(style.text), sdfShape(thumbRect, style),
+                         glm::vec4(0.0f));
     }
 }
 
@@ -302,10 +441,14 @@ WidgetStyle Slider::defaultStyle() const {
 
 void ProgressBar::onPaint(UIBatch& batch) {
     const WidgetStyle style = resolvedStyle(UIRenderer::get().theme());
-    batch.addRect(rect, style.background); // the track (member `color` fallback)
+    batch.addSdfRect(rect, applyOpacity(style.background), sdfShape(rect, style),
+                     glm::vec4(0.0f)); // the track (member `color` fallback)
     const float fillWidth = rect.width * value;
-    if (fillWidth > 0.0f)
-        batch.addRect(UIRect{rect.x, rect.y, fillWidth, rect.height}, style.accent);
+    if (fillWidth > 0.0f) {
+        const UIRect fillRect{rect.x, rect.y, fillWidth, rect.height};
+        batch.addSdfRect(fillRect, applyOpacity(style.accent), sdfShape(fillRect, style),
+                         glm::vec4(0.0f));
+    }
 }
 
 WidgetStyle ProgressBar::defaultStyle() const {
@@ -323,7 +466,7 @@ void Label::onPaint(UIBatch& batch) {
         return;
     const WidgetStyle style = resolvedStyle(UIRenderer::get().theme());
     const float scale = style.fontSize / usedFont->pixelHeight();
-    batch.addText(*usedFont, text, {rect.x, rect.y}, style.text, scale);
+    batch.addText(*usedFont, text, {rect.x, rect.y}, applyOpacity(style.text), scale);
 }
 
 WidgetStyle Label::defaultStyle() const {

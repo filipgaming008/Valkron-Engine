@@ -23,10 +23,13 @@ class Renderer;
 /// production implementation lives inside UIRenderer (GPU ring buffer);
 /// tests can fake it to exercise widget painting headless.
 ///
-/// A frame's output is two draws against one shared vertex buffer:
+/// A frame's output is draws against one shared vertex buffer:
 ///   1. solid quads (sampled from a 1x1 white texture — color passes
-///      through),
-///   2. glyph runs (each sampled from its Font's coverage atlas).
+///      through), SDF-shaped when appended through addSdfRect,
+///   2. glyph runs (each sampled from its Font's coverage atlas),
+///   3. RGBA texture quads (nine-slice panels; UI-3).
+/// All three interleave in APPEND ORDER (a run-sequence number orders the
+/// draws), so tree-order painting z-layers correctly across kinds.
 class VLK_API UIBatch {
 public:
     virtual ~UIBatch() = default;
@@ -41,6 +44,41 @@ public:
     /// Font::appendTextQuads).
     virtual void addGlyphRun(Font& font, std::span<const UIVertex> vertices) = 0;
 
+    /// Appends an SDF-shaped quad (UI-3): the fragment stage renders rounded
+    /// corners + an optional border ring. `shape` = (width, height,
+    /// cornerRadius, borderWidth) in px — the UVs of `quad` carry the pixel
+    /// position within the rect. `ringOnly` masks the quad to the border band
+    /// (the ring draws, the interior does not). The default flattens to
+    /// addQuad so simple sinks (and existing fakes) keep seeing plain quads;
+    /// the GPU sink splits the white-quad stream into runs per shape + border
+    /// color, and record() pushes the params per draw (uniform-style state
+    /// outside the 32-byte vertex).
+    virtual void addSdfQuad(std::array<UIVertex, 6> quad, const glm::vec4& shape,
+                            const glm::vec4& borderColor, bool ringOnly) {
+        (void)shape;
+        (void)borderColor;
+        (void)ringOnly;
+        addQuad(std::move(quad));
+    }
+
+    /// Pixel size of the texture asset (nine-slice brushes, UI-3); {0,0} when
+    /// unavailable — callers fall back to the SDF path. The production sink
+    /// lazily loads the texture (renderer's texture registry) on first query.
+    virtual glm::vec2 textureSize(std::string_view assetPath) {
+        (void)assetPath;
+        return {0.0f, 0.0f};
+    }
+
+    /// Appends a quad sampling the RGBA texture at `assetPath` (nine-slice
+    /// cells, UI-3). Quads with the same path coalesce into one draw; a path
+    /// change splits the run (and re-binds). Default: unsupported (drops) —
+    /// callers gate on textureSize() first.
+    virtual void addTextureQuad(std::string_view assetPath,
+                                std::array<UIVertex, 6> quad) {
+        (void)assetPath;
+        (void)quad;
+    }
+
     /// The font text widgets fall back to when they carry no explicit font.
     /// Null means "no text rendering available" (labels draw nothing).
     virtual Font* font() const { return nullptr; }
@@ -50,6 +88,15 @@ public:
     /// Solid color quad over `rect` (skipped when either dimension is <= 0).
     /// UVs point at the white texture's texel center.
     void addRect(const UIRect& rect, const glm::vec4& color);
+
+    /// SDF-shaped quad over `rect` (skipped when either dimension is <= 0):
+    /// rounded corners + an optional border ring rendered in the fragment
+    /// stage from `shape` = (width, height, cornerRadius, borderWidth) px.
+    /// `borderColor` is the ring color; `ringOnly` masks to the ring (the
+    /// border layer under a separate fill quad). UVs carry the pixel
+    /// position within the rect.
+    void addSdfRect(const UIRect& rect, const glm::vec4& color, const glm::vec4& shape,
+                    const glm::vec4& borderColor, bool ringOnly = false);
 
     /// Text into the batch: bakes the glyph quads for `text` (top-left at
     /// `topLeft`, scaled by `scale`) and routes them to addGlyphRun.

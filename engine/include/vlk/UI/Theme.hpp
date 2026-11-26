@@ -27,8 +27,12 @@ namespace vlk {
 /// Within a resolved style, zeroed STATE colors (backgroundHover/Pressed/
 /// Focused) mean "paint the plain background for that interaction state".
 ///
-/// cornerRadius/borderWidth are authored + serialized here but CONSUMED by
-/// UI-3's shader path; the UI-2 flat-quad rendering ignores them.
+/// cornerRadius/borderWidth drive UI-3's SDF shader path (rounded corners +
+/// border ring). borderColor is the ring color — zeroed derives it from the
+/// fill (fill * 0.55, the classic darker-edge look). texturePath switches a
+/// Panel to nine-slice rendering (NineSliceBrush; empty = the SDF path);
+/// sliceInsets are that texture's left/top/right/bottom texel insets
+/// (zeroed = 12 px).
 struct VLK_API WidgetStyle {
     glm::vec4 background{0.25f, 0.27f, 0.33f, 1.0f};
     glm::vec4 backgroundHover{};   ///< zeroed = paint `background`
@@ -37,14 +41,18 @@ struct VLK_API WidgetStyle {
     glm::vec4 text{1.0f, 1.0f, 1.0f, 1.0f};      ///< labels, check marks, thumbs
     glm::vec4 accent{0.31f, 0.60f, 0.93f, 1.0f}; ///< fills, checked states, sliders
     float fontSize = 24.0f;
-    float cornerRadius = 6.0f; ///< consumed by UI-3's shader path
-    float borderWidth = 0.0f;  ///< consumed by UI-3's shader path
+    float cornerRadius = 6.0f; ///< UI-3: SDF rounded-rect radius (px)
+    float borderWidth = 0.0f;  ///< UI-3: SDF border ring width (px)
+    glm::vec4 borderColor{};   ///< UI-3: ring color; zeroed = fill * 0.55
+    std::string texturePath;   ///< UI-3: nine-slice texture; empty = SDF path
+    glm::vec4 sliceInsets{};   ///< UI-3: nine-slice texel insets l/t/r/b; zeroed = 12
 
     bool operator==(const WidgetStyle&) const = default;
 
     /// True when the field carries a value under the zero-inherit convention.
     static bool isSet(const glm::vec4& color) { return color != glm::vec4(0.0f); }
     static bool isSet(float value) { return value != 0.0f; }
+    static bool isSet(const std::string& value) { return !value.empty(); }
 
     /// True when any field of `style` is set (the style would change
     /// something if blended over a base).
