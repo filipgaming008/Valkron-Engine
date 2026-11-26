@@ -24,7 +24,7 @@ jobs:
             libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DVALKRON_STATIC=${{ matrix.static }}
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DVALKRON_STATIC=${{ matrix.static }} -DVALKRON_WARNINGS_AS_ERRORS=ON
       - name: Build
         run: cmake --build build
       - name: Test
