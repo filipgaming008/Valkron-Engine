@@ -2,12 +2,14 @@
 
 #include "vlk/Core/Defines.hpp"
 #include "vlk/UI/Text.hpp"
+#include "vlk/UI/Theme.hpp"
 #include "vlk/UI/Widget.hpp"
 
 #include <glm/glm.hpp>
 
 #include <array>
 #include <cstddef>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <string_view>
@@ -109,12 +111,58 @@ public:
     /// baked + uploaded on first use. nullptr when the asset is missing.
     std::shared_ptr<Font> defaultFont();
 
+    // -- Theming (UI-2) --------------------------------------------------------
+
+    /// The active theme. Starts default-constructed (name "default", NO
+    /// entries): widgets then resolve to their member defaults — the stock
+    /// pre-theming look. One theme applies per build (buildFrame/paintWidgets
+    /// pass); every widget resolves against it by its vlkTypeName().
+    const Theme& theme() const { return theme_; }
+
+    /// Replaces the active theme and re-arms scene-level theme hints (the
+    /// next deserialized hint applies again). The canonical runtime switch;
+    /// also how tests install a theme headless.
+    void setTheme(Theme theme);
+
+    /// Loads a theme file and installs it (setTheme semantics). Relative
+    /// paths resolve against the asset base (fs::Paths::assetPath — scenes
+    /// author hints as asset-relative, e.g. "themes/light.json"); absolute
+    /// paths are used as-is. A missing/invalid file logs a warning, keeps the
+    /// current theme and returns false.
+    bool loadTheme(const std::filesystem::path& path);
+
+    /// Scene-hint entry point (WidgetNode deserialization of a "theme" key).
+    /// FIRST-LOADED-WINS: a hint applies only when none has been applied since
+    /// the last explicit setTheme/loadTheme, so multiple hints in one scene
+    /// load resolve to the FIRST (the root panel — it serializes before its
+    /// descendants). A missing hint file is still consumed (logged).
+    void applyThemeHint(const std::filesystem::path& path);
+
+    /// Debug hook (temporary, added for UI-2 verification; zero cost unless
+    /// armed): when VLK_UI_THEME_WATCH names a file, each call stats it and —
+    /// whenever the file's write time changed — reads its first line as an
+    /// asset-relative theme path and loadTheme()s it. That is a live theme
+    /// switch without restarting the app: write "themes/light.json" into the
+    /// watched file while the Sandbox runs. buildFrame calls this every frame
+    /// once armed; public so tests can drive it headless.
+    void updateThemeWatch();
+
 private:
     UIRenderer() = default;
     ~UIRenderer();
 
     struct Impl;
     Impl* impl_ = nullptr;
+
+    // Theming state lives OUTSIDE Impl: it survives shutdown/re-init cycles
+    // and is readable headless (tests never init the GPU runtime).
+    Theme theme_;
+    bool themeHintConsumed_ = false;
+
+    // VLK_UI_THEME_WATCH state (see updateThemeWatch).
+    bool themeWatchArmed_ = false;
+    std::filesystem::path themeWatchPath_;
+    std::filesystem::file_time_type themeWatchModified_{};
 };
 
 } // namespace vlk

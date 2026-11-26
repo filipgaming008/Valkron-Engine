@@ -13,7 +13,10 @@
 #include "vlk/Render/Renderer.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -853,12 +856,88 @@ void UIRenderer::shutdown() {
     impl_ = nullptr;
 }
 
+// -- Theming (UI-2) ------------------------------------------------------------
+
+void UIRenderer::setTheme(Theme theme) {
+    theme_ = std::move(theme);
+    themeHintConsumed_ = false; // re-arm scene hints after an explicit switch
+}
+
+bool UIRenderer::loadTheme(const std::filesystem::path& path) {
+    const std::filesystem::path resolved =
+        path.is_absolute() ? path : fs::Paths::assetPath(fs::normalized(path.string()));
+    if (!fs::fileExists(resolved.string())) {
+        VLK_LOG_WARN("UIRenderer: theme file '{}' not found (theme unchanged)",
+                     resolved.string());
+        return false;
+    }
+    theme_ = Theme::loadOrDefault(resolved);
+    themeHintConsumed_ = false; // explicit load: re-arm scene hints
+    VLK_LOG_INFO("UIRenderer: theme '{}' loaded from '{}'", theme_.name, resolved.string());
+    return true;
+}
+
+void UIRenderer::applyThemeHint(const std::filesystem::path& path) {
+    // First-loaded-wins: the first hint since the last explicit setTheme/
+    // loadTheme applies; later hints (e.g. nested panels) in the same scene
+    // load are ignored. The hint is consumed even when its file is missing
+    // (the FIRST hint's intent wins) — note loadTheme() re-arms hints, so
+    // consumption is marked after the load.
+    if (themeHintConsumed_)
+        return;
+    loadTheme(path);
+    themeHintConsumed_ = true;
+}
+
+void UIRenderer::updateThemeWatch() {
+    if (!themeWatchArmed_) {
+        // Arming is one-shot: read the env var once, remember the watched
+        // file's current write time (its initial content does NOT load —
+        // the scene's own hint already established the starting theme).
+        const char* spec = std::getenv("VLK_UI_THEME_WATCH");
+        if (spec == nullptr || *spec == '\0')
+            return;
+        themeWatchArmed_ = true;
+        themeWatchPath_ = spec;
+        std::error_code ec;
+        themeWatchModified_ = std::filesystem::last_write_time(themeWatchPath_, ec);
+        if (ec)
+            themeWatchModified_ = std::filesystem::file_time_type::min();
+        VLK_LOG_INFO("UIRenderer: VLK_UI_THEME_WATCH armed on '{}' (write an asset-relative "
+                     "theme path into it to switch themes live)",
+                     themeWatchPath_.string());
+        return;
+    }
+
+    std::error_code ec;
+    const auto modified = std::filesystem::last_write_time(themeWatchPath_, ec);
+    if (ec || modified == themeWatchModified_)
+        return;
+    themeWatchModified_ = modified;
+
+    std::string content;
+    if (!fs::readFileText(themeWatchPath_.string(), content))
+        return;
+    // First line only, whitespace-trimmed.
+    const size_t begin = content.find_first_not_of(" \t\r\n");
+    if (begin == std::string::npos)
+        return;
+    const size_t end = content.find_last_not_of(" \t\r\n");
+    const std::string themePath = content.substr(begin, end - begin + 1);
+    if (loadTheme(themePath))
+        VLK_LOG_INFO("UIRenderer: theme switched to '{}' (VLK_UI_THEME_WATCH)", themePath);
+}
+
 // -- Frame build --------------------------------------------------------------------
 
 void UIRenderer::buildFrame(Node& widgetRoot, const glm::vec2 framebufferSize) {
     if (impl_ == nullptr)
         return;
     Impl& impl = *impl_;
+
+    // Debug hook: a live theme switch must land BEFORE this frame's widgets
+    // resolve their styles (no-op unless VLK_UI_THEME_WATCH is set).
+    updateThemeWatch();
 
     // A fresh build invalidates whatever the previous batch held.
     impl.pendingFrame = false;

@@ -4,11 +4,13 @@
 #include "vlk/Event/EventBus.hpp"
 #include "vlk/Node/TransformNode.hpp"
 #include "vlk/Serialize/Serialize.hpp"
+#include "vlk/UI/Theme.hpp"
 
 #include <glm/glm.hpp>
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace vlk {
@@ -81,6 +83,29 @@ public:
     bool hovered = false;
     bool pressed = false;
 
+    /// Optional per-node PARTIAL style override (UI-2 theming): non-zeroed
+    /// fields win over the theme (which itself wins over the member
+    /// defaults — see resolvedStyle); zeroed fields inherit. Serialized as a
+    /// "styleOverride" object when it carries any set field (only the
+    /// non-zeroed fields are written).
+    std::optional<WidgetStyle> styleOverride;
+
+    /// Scene-level theme hint (UI-2): a scene may set
+    /// "theme": "themes/dark.json" on a widget — by convention the ROOT
+    /// panel. Applied through UIRenderer::applyThemeHint when deserialized;
+    /// FIRST-LOADED-WINS (later hints in the same load are ignored until an
+    /// explicit UIRenderer::setTheme/loadTheme re-arms them). Serialized only
+    /// when non-empty. The theme is global per build — it styles the whole
+    /// widget tree, not the subtree under the carrying node.
+    std::string themeHint;
+
+    /// Resolves this widget's effective style, per field with the zero-inherit
+    /// convention (see WidgetStyle): styleOverride (non-zeroed fields win) ->
+    /// the theme's entry for this widget's vlkTypeName() (non-zeroed fields
+    /// win) -> the member defaults (defaultStyle()). A type absent from the
+    /// theme resolves entirely from the member defaults.
+    WidgetStyle resolvedStyle(const Theme& theme) const;
+
     bool hitTest(glm::vec2 point) const { return visible && rect.contains(point); }
 
     void setFocused(bool focus) {
@@ -124,6 +149,13 @@ protected:
     void onStart() override;
     void onDestroy() override;
 
+    /// The widget's member fields as a complete fallback style — the LAST
+    /// resolution layer in resolvedStyle (the pre-theming hardcoded colors).
+    /// Base: the generic `color` as the background. State widgets override
+    /// (Button's hover/pressed/focused colors, CheckBox's checked accent,
+    /// Slider's track/fill, Label's text color/size).
+    virtual WidgetStyle defaultStyle() const;
+
     /// Arranges widget children within `contentRect` (this widget's rect
     /// after layout()). The default runs the anchors+offsets pass: children
     /// position themselves from their own anchors against this rect.
@@ -161,6 +193,8 @@ public:
     VLK_NODE_TYPE(Button, "Button")
     using WidgetNode::WidgetNode;
 
+    // UI-2: these state colors are the MEMBER-DEFAULT layer of style
+    // resolution (fallbacks when no styleOverride/theme field wins).
     glm::vec4 normalColor{0.22f, 0.49f, 0.82f, 1.0f};
     glm::vec4 hoverColor{0.31f, 0.60f, 0.93f, 1.0f};
     glm::vec4 pressedColor{0.16f, 0.36f, 0.64f, 1.0f};
@@ -172,6 +206,7 @@ public:
     void onPaint(UIBatch& batch) override;
 
 protected:
+    WidgetStyle defaultStyle() const override;
     void onStart() override;
     void updateColor();
 };
@@ -183,6 +218,7 @@ public:
     using WidgetNode::WidgetNode;
 
     bool checked = false;
+    // Member-default layer (see Button): unchecked box fill, checked accent.
     glm::vec4 checkedColor{0.24f, 0.68f, 0.44f, 1.0f};
     glm::vec4 uncheckedColor{0.4f, 0.42f, 0.47f, 1.0f};
 
@@ -197,6 +233,7 @@ public:
     }
 
 protected:
+    WidgetStyle defaultStyle() const override;
     void onStart() override;
 
 private:
@@ -210,6 +247,7 @@ public:
     using WidgetNode::WidgetNode;
 
     float value = 0.5f; // 0..1
+    // Member-default layer (see Button): track fill, value accent.
     glm::vec4 trackColor{0.18f, 0.19f, 0.24f, 1.0f};
     glm::vec4 fillColor{0.85f, 0.65f, 0.2f, 1.0f};
 
@@ -228,6 +266,7 @@ public:
     }
 
 protected:
+    WidgetStyle defaultStyle() const override;
     void onStart() override;
     void onDestroy() override;
 
@@ -243,6 +282,8 @@ public:
     using WidgetNode::WidgetNode;
 
     float value = 0.0f; // 0..1
+    // Member-default layer (see Button): the value accent (the track is the
+    // widget `color`).
     glm::vec4 fillColor{0.36f, 0.72f, 0.42f, 1.0f};
 
     void setValue(float newValue) { value = std::clamp(newValue, 0.0f, 1.0f); }
@@ -253,6 +294,9 @@ public:
         vlkSerializeWidget(s);
         s.field("value", value);
     }
+
+protected:
+    WidgetStyle defaultStyle() const override;
 };
 
 /// Text widget: draws `text` with its top-left at the rect origin, scaled
@@ -265,6 +309,7 @@ public:
     using WidgetNode::WidgetNode;
 
     std::string text = "Label";
+    // Member-default layer (see Button): text color + size.
     float fontSize = 24.0f;
     glm::vec4 textColor{1.0f, 1.0f, 1.0f, 1.0f};
     /// Explicit font override; nullptr defers to UIBatch::font() (the UI
@@ -272,9 +317,10 @@ public:
     std::shared_ptr<Font> font;
 
     void onPaint(UIBatch& batch) override;
-    /// Text extents when a font is set (advance width at fontSize, height =
-    /// fontSize); falls back to the offsets-derived size otherwise (the
-    /// paint-time batch font is not reachable from a const sizing query).
+    /// Text extents when a font is set (advance width at the resolved
+    /// fontSize, height = that fontSize); falls back to the offsets-derived
+    /// size otherwise (the paint-time batch font is not reachable from a
+    /// const sizing query).
     glm::vec2 preferredSize() const override;
 
     void vlkSerializeProperties(Serializer& s) override {
@@ -284,6 +330,9 @@ public:
         s.field("fontSize", fontSize);
         s.field("textColor", textColor);
     }
+
+protected:
+    WidgetStyle defaultStyle() const override;
 };
 
 } // namespace vlk
