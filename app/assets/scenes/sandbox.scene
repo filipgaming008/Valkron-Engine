@@ -9,7 +9,20 @@
                 "position": [0.0, 0.0, 0.0],
                 "shape": 0,
                 "halfExtents": [10.0, 0.05, 10.0],
-                "mass": 0.0
+                "mass": 0.0,
+                "children": [
+                    {
+                        "type": "MeshNode",
+                        "name": "floor-mesh",
+                        "scale": [20.0, 1.0, 20.0],
+                        "meshPath": "meshes/unit_plane.gltf",
+                        "material": {
+                            "albedoTint": [1.0, 1.0, 1.0, 1.0],
+                            "texturePath": "textures/checker.png",
+                            "shininess": 8.0
+                        }
+                    }
+                ]
             },
             {
                 "type": "RigidBodyNode",
@@ -18,7 +31,32 @@
                 "rotation": [10.0, 20.0, 0.0],
                 "shape": 0,
                 "halfExtents": [0.4, 0.4, 0.4],
-                "mass": 1.0
+                "mass": 1.0,
+                "children": [
+                    {
+                        "type": "MeshNode",
+                        "name": "crate-mesh",
+                        "scale": [0.8, 0.8, 0.8],
+                        "meshPath": "meshes/unit_box.gltf",
+                        "material": {
+                            "albedoTint": [0.9, 0.3, 0.15, 1.0],
+                            "texturePath": "textures/checker.png",
+                            "shininess": 32.0
+                        }
+                    }
+                ]
+            },
+            {
+                "type": "MeshNode",
+                "name": "mesh-crate",
+                "position": [-0.2, 0.4, 1.8],
+                "scale": [0.8, 0.8, 0.8],
+                "meshPath": "meshes/unit_box.gltf",
+                "material": {
+                    "albedoTint": [0.95, 0.6, 0.2, 1.0],
+                    "texturePath": "textures/checker.png",
+                    "shininess": 64.0
+                }
             },
             {
                 "type": "CameraNode",

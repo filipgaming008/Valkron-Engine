@@ -20,6 +20,7 @@ class Renderer;
 class CommandBuffer;
 class Node;
 class TransformNode;
+class CameraNode;
 class SerializeNode;
 
 /// Editor transport state (ED-2). Stopped: the scene shows its saved (pre-
@@ -51,11 +52,14 @@ enum class PlayState { Stopped, Playing, Paused };
 /// Milestone C adds the editing capabilities on top of the shell:
 ///  - Viewport panel: live camera preview (the scene pass's offscreen
 ///    "scene_color" target displayed via ImGui::Image) with a letterboxed
-///    image, gizmo operation toolbar and an optional editor fly camera.
+///    image, gizmo operation toolbar and always-on fly controls. The preview
+///    renders the scene's CameraNode when one exists (and playback is off),
+///    else the editor-owned camera; fly input moves the ACTIVE camera.
 ///  - Editor camera: a standalone CameraNode owned by the editor (never
-///    attached to the scene tree). While "Fly camera" is checked it replaces
-///    the application's camera binding (right-mouse look, WASD+QE fly,
-///    wheel dolly); releasing the toggle restores the scene camera.
+///    attached to the scene tree). It is bound when the scene has no
+///    CameraNode or during play, inheriting the outgoing view's pose
+///    (right-mouse look, WASD+QE fly, wheel dolly while the viewport is
+///    hovered).
 ///  - Gizmos: ImGuizmo translate/rotate/scale on the selected TransformNode
 ///    (world-space manipulation converted back to local space).
 ///  - Undo/redo: transform edits (gizmo drags + inspector widgets) and node
@@ -209,13 +213,15 @@ public:
     /// file stem so the title bar reflects the file.
     void saveProjectAs(std::string_view path);
 
-    // -- Editor camera ---------------------------------------------------------
-    /// The viewport's fly camera state. While on, the editor binds its own
-    /// standalone CameraNode to the renderer every frame (overriding the
-    /// application's camera); turning it off restores the scene's camera.
-    /// Gizmos are available either way (they use the active camera's matrices).
+    // -- Editor camera (ED-6.5) ---------------------------------------------------
+    /// True while the editor-owned camera is the BOUND (active) one — the
+    /// scene has no CameraNode, or playback is running. Internal state, not a
+    /// user toggle: fly controls are always available while the viewport is
+    /// hovered and move the ACTIVE camera (the scene camera when present,
+    /// else the editor camera; the editor camera inherits the active camera's
+    /// pose when it becomes bound). Gizmos are available either way (they use
+    /// the active camera's matrices).
     bool useEditorCamera() const;
-    void setUseEditorCamera(bool enabled);
 
     /// Invoked on File -> Quit. Application::run wires this to quit().
     void setQuitCallback(std::function<void()> callback);
@@ -249,7 +255,13 @@ private:
     /// target generation). Returns false while no preview target exists; on
     /// success fills outRect = {x, y, width, height} of the displayed image.
     bool refreshViewportPreview(float outRect[4]);
-    void updateEditorCamera();
+    /// Per-frame fly-camera update + binding (ED-6.5): applies the fly
+    /// gesture (RMB look + WASD/QE move + wheel dolly, live while the preview
+    /// image is hovered) to `target` — the ACTIVE camera, chosen by the
+    /// caller (the scene CameraNode when present and playback is off, else
+    /// the editor-owned camera) — and binds it for the next frame's camera
+    /// UBO.
+    void updateFlyCamera(CameraNode* target);
     void drawViewportGizmo();
     void applyManipulatedWorld(TransformNode& node, const glm::mat4& manipulatedWorld);
 
@@ -287,6 +299,11 @@ private:
     /// scene; unsaved dot, middle-click/X close) + the unsaved-changes
     /// prompt modal.
     void drawSceneTabBar();
+    /// Resolves a tab-bar click on the COMBINED tab index (scene tabs first,
+    /// then script tabs): a scene click yields the script selection and
+    /// queues the activation; a script click swaps the editing surface.
+    /// Shared by the real bar clicks and the clicktab:N verification hook.
+    void handleTabBarClick(int combinedIndex);
     /// The Save / Don't Save / Cancel modal for the tab pending a close.
     void drawClosePromptModal();
     /// Resolves the pending unsaved-changes prompt: 0 = Save (write the
@@ -323,6 +340,9 @@ private:
     /// .png/.jpg -> texture preview popup; .gltf/... -> mesh info popup;
     /// anything else logs a no-op. Folders do nothing.
     void openBrowserEntry(const BrowserRow& row);
+    /// File > Open Project... (ED-6.3): raises + focuses the Assets panel
+    /// pre-filtered on ".vproj" (the project picker).
+    void openProjectPicker();
     /// The script editing surface for the ACTIVE script tab (multiline
     /// buffer, Save button + dirty tracking). Docked with the Viewport (same
     /// center dock node); the tab itself lives in the top tab bar.

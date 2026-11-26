@@ -40,6 +40,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -222,6 +223,22 @@ RigidBodyNode* findBodyNode(Node* root, PhysicsBodyId bodyId) {
     return nullptr;
 }
 
+/// One-shot node->body pose sync over `node`'s subtree (ED-6.2, play start):
+/// every RigidBodyNode — dynamic AND static — copies its current transform
+/// into its physics body. `count` receives the number of nodes visited (the
+/// play log reports it; bodies skipped for invalidity are included — they
+/// have nothing to sync).
+void syncBodyPosesFromNodes(Node* node, uint32_t& count) {
+    if (node == nullptr)
+        return;
+    if (auto* body = dynamic_cast<RigidBodyNode*>(node)) {
+        body->syncBodyFromNode();
+        ++count;
+    }
+    for (const auto& child : node->children())
+        syncBodyPosesFromNodes(child.get(), count);
+}
+
 /// Closest CPU triangle hit so far (node + world-space position/distance).
 struct MeshPickResult {
     Node* node = nullptr;
@@ -377,16 +394,23 @@ struct Editor::Impl {
     bool pendingStop = false;
     std::function<void()> quitCallback;
 
-    // -- Editor camera (milestone C) ---------------------------------------------
-    /// Standalone camera the editor owns while "Fly camera" is on. Never
-    /// attached to the scene tree (it must not be ticked/rendered/serialized
-    /// by the scene), so it is not started either — only its transform and
-    /// projection parameters matter for view()/projection().
+    // -- Editor camera (ED-6.5) -----------------------------------------------
+    /// Standalone camera the editor owns for the times the SCENE has no
+    /// CameraNode (or playback is on). Never attached to the scene tree (it
+    /// must not be ticked/rendered/serialized by the scene), so it is not
+    /// started either — only its transform and projection parameters matter
+    /// for view()/projection().
     std::unique_ptr<CameraNode> editorCamera;
+    /// Internal ED-6.5 state: true while the EDITOR camera is the bound
+    /// (active) one — when the scene has no CameraNode and during play.
+    /// Not a user toggle (the Fly camera checkbox is gone; fly input always
+    /// moves the ACTIVE camera).
     bool useEditorCamera = false;
-    /// First activation inherits the currently bound camera's pose so the
-    /// preview does not jump when the toggle goes on.
-    bool editorCameraInitialized = false;
+    /// The camera the fly gesture currently drives (the scene CameraNode or
+    /// the editor camera). Re-acquired on change: the editor camera inherits
+    /// the outgoing view's pose, and the gesture's yaw/pitch re-derives from
+    /// the target's rotation.
+    CameraNode* flyTarget = nullptr;
     float editorYaw = 0.0f;   // radians around +Y
     float editorPitch = 0.0f; // radians; positive looks up
     float flySpeed = 4.0f;    // m/s (Shift doubles it, wheel dollies)
@@ -445,15 +469,18 @@ struct Editor::Impl {
 
     // -- Play/stop debug hook (ED-2 verification; inert without the env var) ---
     struct PlayDebugStep {
-        enum class Kind { Wait, Play, Pause, Stop, Position, Quit };
+        enum class Kind { Wait, Play, Pause, Stop, Position, Fly, Quit };
         Kind kind = Kind::Wait;
-        uint64_t frames = 0; // Wait: frames to hold
+        uint64_t frames = 0; // Wait: frames to hold; Fly: hold duration
         std::string node;    // Position: node name (recursive lookup)
     };
     uint64_t playDebugFrame = 0;
     bool playDebugParsed = false;
     size_t playDebugCursor = 0;
     uint64_t playDebugDueFrame = 0; // first editor frame the next step may run on
+    /// Frames of synthetic fly input left (the flyw:N step; counts down each
+    /// frame, the last one releases the held controls).
+    int64_t flyInjectLeft = 0;
     std::vector<PlayDebugStep> playDebugSteps;
 
     // -- Undo/redo ------------------------------------------------------------------
@@ -514,14 +541,17 @@ struct Editor::Impl {
 
     // -- Tab debug hook (ED-3 verification; inert without the env var) -----------
     struct TabDebugStep {
-        enum class Kind { Wait, Create, Open, Activate, Close, Answer, MarkDirty, Tabs, Position, Quit };
+        enum class Kind { Wait, Create, Open, Activate, Close, Answer, MarkDirty, Tabs, Tree, Position, ClickTab, Quit };
         Kind kind = Kind::Wait;
         uint64_t frames = 0; // Wait: frames to hold
-        int64_t index = 0;   // Activate/Close: tab index; Answer: choice
+        int64_t index = 0;   // Activate/Close: tab index; Answer: choice; ClickTab: combined index
         std::string text;    // Create: name / Open: path / Position: node / Answer: verb
     };
     uint64_t tabDebugFrame = 0;
     bool tabDebugParsed = false;
+    /// True once a non-empty VLK_EDITOR_TAB_DEBUG parsed (click instrumentation
+    /// + extra logging run only then).
+    bool tabDebugArmed = false;
     size_t tabDebugCursor = 0;
     uint64_t tabDebugDueFrame = 0; // first editor frame the next step may run on
     std::vector<TabDebugStep> tabDebugSteps;
@@ -533,6 +563,17 @@ struct Editor::Impl {
     /// relPath of the last-clicked row (Enter opens it).
     std::string browserSelectedRow;
     bool showBrowser = true;
+    /// Deferred SetWindowFocus("Assets") (ED-6.3): File > Open Project...
+    /// raises + focuses the panel so the pre-filtered picker is actually
+    /// VISIBLE even when the panel is docked away as a tab or collapsed.
+    /// Applied in drawMainWindow's host-window scope (a focus change issued
+    /// inside the menu popup stack can be discarded with it).
+    bool pendingBrowserFocus = false;
+    /// Verification hook state (VLK_EDITOR_BROWSER_DEBUG): a pending folder
+    /// toggle (relPath — the row loop flips its stored open state) and a
+    /// request to log the VISIBLE rows of the next listing pass.
+    std::string pendingBrowserToggle;
+    bool browserDumpVisible = false;
 
     // -- Script tabs (ED-4) --------------------------------------------------------
     /// Script edit tabs share the TOP TAB BAR with the scene tabs (ED-4
@@ -719,10 +760,10 @@ struct Editor::Impl {
 
     // -- Browser debug hook (ED-4 verification; inert without the env var) --------
     struct BrowserDebugStep {
-        enum class Kind { Wait, List, Filter, Refresh, Open, Scenes, Scripts, Edit, Save, Texture, Quit };
+        enum class Kind { Wait, List, Filter, Refresh, Open, Scenes, Scripts, Edit, Save, Texture, ProjectPicker, Toggle, Rows, Quit };
         Kind kind = Kind::Wait;
         uint64_t frames = 0; // Wait: frames to hold
-        std::string text;    // Filter/Open/Edit/Texture: argument
+        std::string text;    // Filter/Open/Edit/Texture/Toggle: argument
     };
     uint64_t browserDebugFrame = 0;
     bool browserDebugParsed = false;
@@ -1124,10 +1165,18 @@ void Editor::shutdown() {
     impl.editPending = false;
     impl.editPendingNode = nullptr;
     impl.gizmoDragging = false;
+    impl.flyTarget = nullptr;
     impl.editorCamera.reset();
 
     if (!impl.initialized)
         return;
+
+    // GPU quiescence FIRST: the last submitted frames' command buffers still
+    // reference the preview + texture-preview descriptor sets freed below —
+    // freeing them while a frame is in flight is a validation error
+    // (VUID-vkFreeDescriptorSets-pDescriptorSets-00309).
+    if (impl.renderer)
+        impl.renderer->waitIdle();
 
     // The preview descriptor sets go back to ImGui's own pool before the
     // backend tears them down (viewport preview + texture preview).
@@ -1200,7 +1249,17 @@ void Editor::play() {
         return; // Play while playing: no-op
     if (impl.playState == PlayState::Paused) {
         // Resume: the application's accumulator reset means the simulation
-        // continues from the frozen state at a fresh fixed step.
+        // continues from the frozen state at a fresh fixed step. ED-6.2: the
+        // one-shot body sync runs here too, so edits made during the run —
+        // including gizmo drags while paused — drive the live simulation.
+        if (Node* scene = SceneManager::get().currentScene()) {
+            uint32_t syncedBodies = 0;
+            syncBodyPosesFromNodes(scene, syncedBodies);
+            if (syncedBodies > 0)
+                VLK_LOG_INFO("Editor: play resumed — synced {} rigid body pose(s) from "
+                             "the edited node transforms",
+                             syncedBodies);
+        }
         impl.playState = PlayState::Playing;
         VLK_LOG_INFO("Editor: play resumed");
         return;
@@ -1224,6 +1283,20 @@ void Editor::play() {
     session.wasDirty = tab->dirty;
     const std::string rootType = session.snapshot.rootType;
     impl.playSessions[tab->id] = std::move(session);
+
+    // ED-6.2: bodies are created at scene LOAD (RigidBodyNode::onStart) from
+    // the then-current transforms; edits made while stopped move the NODE but
+    // never the BODY, so the first play would simulate from the stale
+    // load-time pose (the "correct only on the second run" report). One-shot
+    // node->body sync over the whole tree — statics included, a moved floor
+    // collider is stale the same way.
+    uint32_t syncedBodies = 0;
+    syncBodyPosesFromNodes(scene, syncedBodies);
+    if (syncedBodies > 0)
+        VLK_LOG_INFO("Editor: play — synced {} rigid body pose(s) from the edited node "
+                     "transforms",
+                     syncedBodies);
+
     impl.playState = PlayState::Playing;
     VLK_LOG_INFO("Editor: play started — scene tab {} ('{}') captured into the pre-play "
                  "snapshot (root type '{}')",
@@ -1248,21 +1321,6 @@ void Editor::stop() {
 }
 
 bool Editor::useEditorCamera() const { return impl_->useEditorCamera; }
-
-void Editor::setUseEditorCamera(bool enabled) {
-    Impl& impl = *impl_;
-    if (enabled == impl.useEditorCamera)
-        return;
-    impl.useEditorCamera = enabled;
-    if (enabled) {
-        // The next viewport frame inherits the active camera's pose.
-        impl.editorCameraInitialized = false;
-    } else if (impl.renderer != nullptr) {
-        // Hand the view straight back to the scene's camera (fresh lookup —
-        // the remembered pointer may be stale across a scene switch).
-        impl.renderer->setCamera(findCamera(impl.sceneRoot));
-    }
-}
 
 void Editor::setQuitCallback(std::function<void()> callback) {
     impl_->quitCallback = std::move(callback);
@@ -1697,17 +1755,8 @@ void Editor::drawMainWindow() {
             // -- Project (ED-5) --------------------------------------------------
             if (ImGui::MenuItem("New Project"))
                 requestNewProject();
-            if (ImGui::MenuItem("Open Project...")) {
-                // No native file dialog in this milestone: the Assets panel IS
-                // the picker — raise it pre-filtered on ".vproj" (a double-
-                // click opens; the .vproj row action maps to OpenProject).
-                impl.showBrowser = true;
-                ensureBrowserRoot();
-                impl.browser.setFilter(".vproj");
-                std::snprintf(impl.browserFilter, sizeof(impl.browserFilter), "%s",
-                              impl.browser.filter().c_str());
-                VLK_LOG_INFO("Editor: pick a .vproj in the Assets panel to open it");
-            }
+            if (ImGui::MenuItem("Open Project..."))
+                openProjectPicker(); // ED-6.3: raise + focus + filter (shared method)
             if (ImGui::BeginMenu("Open Recent Project")) {
                 if (impl.project.recentProjects.empty()) {
                     ImGui::MenuItem("(none)", nullptr, /*selected=*/false,
@@ -1759,6 +1808,14 @@ void Editor::drawMainWindow() {
     // window (above the dockspace). Click activates (queued to the frame
     // boundary), X / middle-click closes (dirty tabs prompt first).
     drawSceneTabBar();
+
+    // ED-6.3: a deferred "raise the Assets panel" from File > Open Project...
+    // (openProjectPicker) — applied OUTSIDE the menu popup stack, where the
+    // focus change sticks (focusing a tab-docked window selects its tab).
+    if (impl.pendingBrowserFocus) {
+        impl.pendingBrowserFocus = false;
+        ImGui::SetWindowFocus("Assets");
+    }
 
     // "Save Scene As..." is opened here — in the host window's scope, outside
     // the menu bar/menu popup scopes (an OpenPopup issued inside the menu or
@@ -1908,8 +1965,7 @@ void Editor::drawSceneTabBar() {
     /// reported selection is NOT used for activation: it lags the engine
     /// (SetSelected catch-up, bar rebuilds after a project switch) — treating
     /// a selection change as a click queued a switch EVERY FRAME and made the
-    /// two selections chase each other forever. IsItemClicked is a real
-    /// pointer press on the tab and never fires during catch-up.
+    /// two selections chase each other forever.
     int uiClicked = -1;
     if (ImGui::BeginTabBar("SceneTabs", ImGuiTabBarFlags_None)) {
         const bool scriptSelected = impl.activeScriptId >= 0;
@@ -1937,11 +1993,23 @@ void Editor::drawSceneTabBar() {
             bool open = true;
             const bool selected =
                 ImGui::BeginTabItem(label.c_str(), &open, flags);
-            if (selected) {
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
-                    uiClicked = index;
-                ImGui::EndTabItem();
+            // Click-to-activate (ED-6.4): checked for EVERY tab, not only the
+            // selected one. TabItemEx returns `tab_contents_visible` — FALSE
+            // for an unselected tab on the very frame it is clicked (the
+            // click only queues the bar's selection via TabBarQueueFocus;
+            // BeginTabItem starts returning true from the NEXT frame, when
+            // the click is already over). It ItemAdds the tab's rect either
+            // way, so IsItemClicked refers to the clicked tab and is exactly
+            // the signal the old `if (selected)` gate swallowed.
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                uiClicked = index;
+                if (impl.tabDebugArmed)
+                    VLK_LOG_INFO("Editor: tab-debug tab bar click: scene tab {} "
+                                 "(selected={} engine-active={})",
+                                 index, selected, index == scenes.activeIndex());
             }
+            if (selected)
+                ImGui::EndTabItem();
             if (!open)
                 requestCloseTab(index); // X button or middle-click
         }
@@ -1957,11 +2025,15 @@ void Editor::drawSceneTabBar() {
             bool open = true;
             const std::string label = script.path.filename().string();
             const bool selected = ImGui::BeginTabItem(label.c_str(), &open, flags);
-            if (selected) {
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
-                    uiClicked = sceneCount + static_cast<int>(scriptIndex);
-                ImGui::EndTabItem();
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+                uiClicked = sceneCount + static_cast<int>(scriptIndex);
+                if (impl.tabDebugArmed)
+                    VLK_LOG_INFO("Editor: tab-debug tab bar click: script tab {} "
+                                 "(selected={})",
+                                 scriptIndex, selected);
             }
+            if (selected)
+                ImGui::EndTabItem();
             if (!open)
                 requestCloseScriptTab(scriptIndex); // X button or middle-click
         }
@@ -1971,17 +2043,30 @@ void Editor::drawSceneTabBar() {
     // Click-to-activate (combined): a real click switches — a scene click
     // yields the script selection (the scene activates only when it is not
     // already the active one); a script click only swaps the editing
-    // surface (no scene state changes).
-    if (uiClicked >= 0) {
-        if (uiClicked < sceneCount) {
-            impl.activeScriptId = -1;
-            if (uiClicked != scenes.activeIndex())
-                activateTab(uiClicked);
-        } else {
-            const size_t scriptIndex = static_cast<size_t>(uiClicked - sceneCount);
-            if (scriptIndex < impl.scriptTabs.size())
-                impl.activeScriptId = static_cast<int64_t>(impl.scriptTabs[scriptIndex].id);
+    // surface (no scene state changes). The verification hook's clicktab:N
+    // runs through the same handler.
+    if (uiClicked >= 0)
+        handleTabBarClick(uiClicked);
+}
+
+/// Resolves a click on the tab bar's combined index (the shared activation
+/// path — real bar clicks and the clicktab:N hook step land here).
+void Editor::handleTabBarClick(int combinedIndex) {
+    Impl& impl = *impl_;
+    SceneManager& scenes = SceneManager::get();
+    const int sceneCount = scenes.tabCount();
+    if (combinedIndex < 0)
+        return;
+    if (combinedIndex < sceneCount) {
+        impl.activeScriptId = -1;
+        if (combinedIndex != scenes.activeIndex()) {
+            VLK_LOG_INFO("Editor: tab bar click activates scene tab {}", combinedIndex);
+            activateTab(combinedIndex);
         }
+    } else {
+        const size_t scriptIndex = static_cast<size_t>(combinedIndex - sceneCount);
+        if (scriptIndex < impl.scriptTabs.size())
+            impl.activeScriptId = static_cast<int64_t>(impl.scriptTabs[scriptIndex].id);
     }
 }
 
@@ -2913,41 +2998,70 @@ bool Editor::refreshViewportPreview(float outRect[4]) {
     return true;
 }
 
-/// Per-frame editor camera update + binding. Runs only while "Fly camera" is
-/// on: the standalone camera node drives the renderer's view for the NEXT
-/// frame (the camera UBO is uploaded in beginFrame, before this editor render
-/// — the override sticks because it happens after the app's own onRender
-/// setCamera of the same frame).
-void Editor::updateEditorCamera() {
+/// Per-frame fly-camera update + binding (ED-6.5). The fly gesture — RMB
+/// look, WASD+QE move, wheel dolly — is ALWAYS live while the cursor is over
+/// the preview image (the "Fly camera" checkbox is gone) and drives the
+/// ACTIVE camera `target`: the scene's CameraNode when one exists and
+/// playback is off, else the editor-owned standalone camera. The binding
+/// sticks because it happens after the app's own onRender setCamera of the
+/// same frame (the camera UBO is uploaded in the NEXT beginFrame).
+///
+/// Target switches are seamless: when the editor camera becomes active it
+/// inherits the outgoing active camera's full pose (the preview does not
+/// jump), and the gesture's yaw/pitch state re-derives from the target's
+/// rotation. While the look gesture is idle the yaw/pitch FOLLOW the target,
+/// so inspector/gizmo edits to the camera node are respected instead of
+/// snapping back on the next look.
+///
+/// Flying the SCENE camera is an edit: its tab is marked unsaved (visible
+/// dirty dot). No undo entry is captured for fly motion (ED-6.5 scope).
+void Editor::updateFlyCamera(CameraNode* target) {
     Impl& impl = *impl_;
-
+    if (target == nullptr)
+        return;
     if (impl.editorCamera == nullptr)
         impl.editorCamera = std::make_unique<CameraNode>("editor-camera");
 
-    // First activation: inherit the currently bound camera's pose so the
-    // preview continues from the view the user was looking at.
-    if (!impl.editorCameraInitialized) {
-        impl.editorCameraInitialized = true;
-        if (const CameraNode* active = impl.renderer->activeCamera();
-            active != nullptr && active != impl.editorCamera.get()) {
-            TransformState pose;
-            if (decomposeTransform(active->worldMatrix(), pose)) {
-                impl.editorCamera->setPosition(pose.position);
-                const glm::vec3 forward = pose.rotation * glm::vec3(0.0f, 0.0f, -1.0f);
-                impl.editorPitch =
-                    std::asin(std::clamp(forward.y, -1.0f, 1.0f));
-                impl.editorYaw = std::atan2(-forward.x, -forward.z);
+    // (Re-)acquisition: the editor camera inherits the outgoing view's full
+    // pose (its rotation is materialized too — the idle-follow below derives
+    // the gesture's yaw/pitch from the target's ACTUAL rotation, which is
+    // identity until the inherited pose is written into it).
+    if (impl.flyTarget != target) {
+        impl.flyTarget = target;
+        VLK_LOG_INFO("Editor: fly controls now drive the ACTIVE camera: '{}' ({})",
+                     target->name(),
+                     target == impl.editorCamera.get() ? "editor camera"
+                                                       : "scene camera node");
+        if (target == impl.editorCamera.get()) {
+            if (const CameraNode* active = impl.renderer->activeCamera();
+                active != nullptr && active != impl.editorCamera.get()) {
+                TransformState pose;
+                if (decomposeTransform(active->worldMatrix(), pose)) {
+                    impl.editorCamera->setPosition(pose.position);
+                    impl.editorCamera->setRotation(pose.rotation);
+                }
             }
         }
     }
-    impl.editorCamera->setRotation(impl.editorCameraRotation());
+
+    bool moved = false;
+
+    // Look gesture idle (whether or not the viewport is hovered): the
+    // yaw/pitch state follows the target, so external edits (inspector/gizmo)
+    // are the next look's starting orientation instead of being overwritten
+    // by stale state.
+    if (!impl.imageHovered || !ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+        TransformState pose;
+        if (decomposeTransform(target->worldMatrix(), pose)) {
+            const glm::vec3 forward = pose.rotation * glm::vec3(0.0f, 0.0f, -1.0f);
+            impl.editorPitch = std::asin(std::clamp(forward.y, -1.0f, 1.0f));
+            impl.editorYaw = std::atan2(-forward.x, -forward.z);
+        }
+    }
 
     // Controls are live while the cursor is over the preview image.
     if (impl.imageHovered) {
         const ImGuiIO& io = ImGui::GetIO();
-        const glm::quat rotation = impl.editorCameraRotation();
-        const glm::vec3 forward = rotation * glm::vec3(0.0f, 0.0f, -1.0f);
-        const glm::vec3 right = rotation * glm::vec3(1.0f, 0.0f, 0.0f);
 
         // Right mouse: look (yaw/pitch from the raw mouse delta).
         if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
@@ -2955,9 +3069,13 @@ void Editor::updateEditorCamera() {
             impl.editorYaw -= static_cast<float>(io.MouseDelta.x) * lookSpeed;
             impl.editorPitch -= static_cast<float>(io.MouseDelta.y) * lookSpeed;
             impl.editorPitch = std::clamp(impl.editorPitch, -1.553f, 1.553f);
-            impl.editorCamera->setRotation(impl.editorCameraRotation());
+            target->setRotation(impl.editorCameraRotation());
+            moved = true;
 
             // WASD+QE fly (forward/back, strafe, up/down in world space).
+            const glm::quat rotation = impl.editorCameraRotation();
+            const glm::vec3 forward = rotation * glm::vec3(0.0f, 0.0f, -1.0f);
+            const glm::vec3 right = rotation * glm::vec3(1.0f, 0.0f, 0.0f);
             const float speed =
                 impl.flySpeed * (ImGui::IsKeyDown(ImGuiKey_LeftShift) ? 2.0f : 1.0f);
             glm::vec3 move(0.0f);
@@ -2973,19 +3091,33 @@ void Editor::updateEditorCamera() {
                 move += glm::vec3(0.0f, 1.0f, 0.0f);
             if (ImGui::IsKeyDown(ImGuiKey_Q))
                 move -= glm::vec3(0.0f, 1.0f, 0.0f);
-            impl.editorCamera->setPosition(impl.editorCamera->local.position +
-                                           move * speed * io.DeltaTime);
+            if (move != glm::vec3(0.0f)) {
+                target->setPosition(target->local.position + move * speed * io.DeltaTime);
+                moved = true;
+            }
         }
 
         // Wheel: dolly along the view direction.
         if (io.MouseWheel != 0.0f) {
+            const glm::quat rotation = impl.editorCameraRotation();
+            const glm::vec3 forward = rotation * glm::vec3(0.0f, 0.0f, -1.0f);
             const float dolly = static_cast<float>(io.MouseWheel) * impl.flySpeed * 0.25f;
-            impl.editorCamera->setPosition(impl.editorCamera->local.position +
-                                           forward * dolly);
+            target->setPosition(target->local.position + forward * dolly);
+            moved = true;
         }
     }
 
-    impl.renderer->setCamera(impl.editorCamera.get());
+    // Flying the scene camera is an edit: the tab shows its unsaved dot
+    // (logged once per dirty transition, not per frame).
+    if (moved && target != impl.editorCamera.get()) {
+        if (const SceneTab* tab = SceneManager::get().activeTab(); tab && !tab->dirty)
+            VLK_LOG_INFO("Editor: fly moved the scene camera — scene tab {} ('{}') "
+                         "marked unsaved",
+                         SceneManager::get().activeIndex(), tab->title());
+        impl.markActiveTabDirty();
+    }
+
+    impl.renderer->setCamera(target);
 }
 
 /// Converts an ImGuizmo-manipulated world matrix back into the node's local
@@ -3009,18 +3141,20 @@ void Editor::applyManipulatedWorld(TransformNode& node, const glm::mat4& manipul
 }
 
 /// The ImGuizmo edit surface: translate/rotate/scale on the selected
-/// TransformNode, using the active camera's matrices (editor camera while
-/// "Fly camera" is on, otherwise the application's camera). The manipulation
-/// runs on the node's WORLD matrix; applyManipulatedWorld() converts the
-/// result back into local space. One undo snapshot is captured per drag.
+/// TransformNode, using the ACTIVE camera's matrices (the scene camera when
+/// present and playback is off, else the editor camera — ED-6.5). The
+/// manipulation runs on the node's WORLD matrix; applyManipulatedWorld()
+/// converts the result back into local space. One undo snapshot is captured
+/// per drag.
 void Editor::drawViewportGizmo() {
     Impl& impl = *impl_;
 
     auto* node = dynamic_cast<TransformNode*>(impl.selected);
     const bool nodeValid = node != nullptr && isNodeInTree(impl.sceneRoot, node);
-    const CameraNode* camera = impl.useEditorCamera
-        ? (impl.editorCamera ? impl.editorCamera.get() : nullptr)
-        : impl.renderer->activeCamera();
+    // ED-6.5: the ACTIVE camera — whatever the binding logic bound this frame
+    // (the scene camera when present and playback is off, else the editor
+    // camera) — is also what rendered the preview.
+    const CameraNode* camera = impl.renderer->activeCamera();
     const bool canDraw = nodeValid && camera != nullptr && impl.preview.set != VK_NULL_HANDLE &&
                          impl.imageSize.x > 0.0f && impl.imageSize.y > 0.0f;
 
@@ -3238,9 +3372,7 @@ void Editor::updateViewportPicking() {
                         ? impl.sceneRoot->findChild(click.node, /*recursive=*/true)
                         : nullptr;
                     auto* transform = dynamic_cast<TransformNode*>(target);
-                    const CameraNode* camera = impl.useEditorCamera
-                        ? (impl.editorCamera ? impl.editorCamera.get() : nullptr)
-                        : impl.renderer->activeCamera();
+                    const CameraNode* camera = impl.renderer->activeCamera();
                     if (transform == nullptr || camera == nullptr)
                         continue; // node/camera not ready yet — try next frame
                     const glm::vec4 clip = camera->projection(impl.previewAspect()) *
@@ -3326,9 +3458,9 @@ void Editor::resolveViewportPick(const float screenPos[2], bool keepOnMiss) {
     Impl& impl = *impl_;
     if (impl.imageSize.x <= 0.0f || impl.imageSize.y <= 0.0f)
         return;
-    const CameraNode* camera = impl.useEditorCamera
-        ? (impl.editorCamera ? impl.editorCamera.get() : nullptr)
-        : impl.renderer->activeCamera();
+    // The same camera whose view/projection rendered the preview (ED-6.5:
+    // the active camera — scene camera when present and playback is off).
+    const CameraNode* camera = impl.renderer->activeCamera();
     if (camera == nullptr)
         return;
 
@@ -3377,6 +3509,18 @@ void Editor::resolveViewportPick(const float screenPos[2], bool keepOnMiss) {
     }
 
     if (hitNode != nullptr) {
+        // ED-6.1: a hit on a body's MESH CHILD selects the body node — the
+        // visual belongs to the physics node (the crate's box body and its
+        // crate-mesh child are coincident, and moving the mesh child with a
+        // gizmo would detach the visual from the collider). Pure mesh nodes
+        // (no body ancestor) keep their own selection.
+        for (Node* ancestor = hitNode->parent(); ancestor != nullptr;
+             ancestor = ancestor->parent()) {
+            if (dynamic_cast<RigidBodyNode*>(ancestor) != nullptr) {
+                hitNode = ancestor;
+                break;
+            }
+        }
         impl.selected = hitNode; // hierarchy + inspector read `selected`
         VLK_LOG_INFO("Editor: picked '{}' ({}, distance {:.2f}, hit at {:.2f} {:.2f} {:.2f})",
                      hitNode->name(), hitSource, hitDistance, hitPosition.x, hitPosition.y,
@@ -3405,6 +3549,9 @@ void Editor::resolveViewportPick(const float screenPos[2], bool keepOnMiss) {
 ///     "stop"      Editor::stop() (queued; applied at the frame boundary)
 ///     "wait:N"    gate the following steps for N editor frames
 ///     "pos:NAME"  log the named node's world position (recursive lookup)
+///     "flyw:N"    hold the fly gesture (RMB + W, cursor over the preview
+///                 center) for N editor frames — moves the ACTIVE camera
+///                 (ED-6.5)
 ///     "quit"      invoke the editor quit callback (graceful shutdown path)
 /// Example: "wait:120;pos:crate;play;wait:90;pause;stop;quit".
 /// Inert without the env var (sibling of VLK_EDITOR_PICK_DEBUG).
@@ -3442,6 +3589,15 @@ void Editor::updatePlayDebugHook() {
                     step.kind = Impl::PlayDebugStep::Kind::Position;
                     step.node = std::string(item.substr(4));
                     impl.playDebugSteps.push_back(std::move(step));
+                } else if (item.rfind("flyw:", 0) == 0) {
+                    // ED-6.5: hold the fly gesture (RMB + W, cursor over the
+                    // preview center) for N editor frames — moves the ACTIVE
+                    // camera without input automation.
+                    Impl::PlayDebugStep step;
+                    step.kind = Impl::PlayDebugStep::Kind::Fly;
+                    step.frames = std::strtoull(std::string(item.substr(5)).c_str(),
+                                                nullptr, 10);
+                    impl.playDebugSteps.push_back(std::move(step));
                 } else {
                     allParsed = false;
                 }
@@ -3450,7 +3606,7 @@ void Editor::updatePlayDebugHook() {
                 VLK_LOG_INFO("Editor: play-debug script armed ({} steps)", impl.playDebugSteps.size());
             } else {
                 VLK_LOG_WARN("Editor: VLK_EDITOR_PLAY_DEBUG='{}' not understood (expected "
-                             "'play'/'pause'/'stop'/'wait:N'/'pos:NAME'/'quit', "
+                             "'play'/'pause'/'stop'/'wait:N'/'pos:NAME'/'flyw:N'/'quit', "
                              "semicolon-separated)",
                              spec);
                 impl.playDebugSteps.clear();
@@ -3492,6 +3648,13 @@ void Editor::updatePlayDebugHook() {
                 }
                 break;
             }
+            case Impl::PlayDebugStep::Kind::Fly:
+                VLK_LOG_INFO("Editor: play-debug -> fly gesture for {} frames "
+                             "(RMB + W over the preview center — moves the ACTIVE "
+                             "camera)",
+                             step.frames);
+                impl.flyInjectLeft = static_cast<int64_t>(step.frames);
+                break;
             case Impl::PlayDebugStep::Kind::Quit:
                 VLK_LOG_INFO("Editor: play-debug quit");
                 if (impl.quitCallback)
@@ -3501,6 +3664,24 @@ void Editor::updatePlayDebugHook() {
                 break;
         }
         ++impl.playDebugCursor;
+    }
+
+    // Synthetic fly input (flyw:N): queued before NewFrame each frame, so the
+    // gesture is live for it — cursor over the preview center (last frame's
+    // recorded image rect) + RMB + W. The final frame releases the controls.
+    if (impl.flyInjectLeft > 0) {
+        --impl.flyInjectLeft;
+        ImGuiIO& io = ImGui::GetIO();
+        if (impl.flyInjectLeft > 0 && impl.imageSize.x > 0.0f) {
+            const ImVec2 center{impl.imageMin.x + impl.imageSize.x * 0.5f,
+                                impl.imageMin.y + impl.imageSize.y * 0.5f};
+            io.AddMousePosEvent(center.x, center.y);
+            io.AddMouseButtonEvent(ImGuiMouseButton_Right, true);
+            io.AddKeyEvent(ImGuiKey_W, true);
+        } else {
+            io.AddMouseButtonEvent(ImGuiMouseButton_Right, false);
+            io.AddKeyEvent(ImGuiKey_W, false);
+        }
     }
 }
 
@@ -3514,6 +3695,10 @@ void Editor::updatePlayDebugHook() {
 ///                      re-bind and the position log have a target
 ///     "open:PATH"      openScene() with an ASSET-RELATIVE scene path
 ///     "activate:N"     activateTab(N) — the real queued switch path
+///     "clicktab:N"     synthesize a TOP TAB BAR click on the combined tab
+///                      index (scene tabs first, then scripts) — the same
+///                      handleTabBarClick path a real left-click resolves
+///                      (ED-6.4)
 ///     "close:N"        requestCloseTab(N) — a dirty tab opens the prompt
 ///     "answer:save|dont|cancel"  resolve the pending unsaved prompt
 ///     "markdirty"      markDirty(activeIndex()) (simulates an edit)
@@ -3554,6 +3739,10 @@ void Editor::updateTabDebugHook() {
                     push(Impl::TabDebugStep::Kind::MarkDirty);
                 } else if (item == "tabs") {
                     push(Impl::TabDebugStep::Kind::Tabs);
+                } else if (item == "tree") {
+                    // ED-6.1: dump the ACTIVE tab's tree (the hierarchy's
+                    // content) — migrated demo nodes are visible here.
+                    push(Impl::TabDebugStep::Kind::Tree);
                 } else if (item.rfind("create", 0) == 0 &&
                            (item.size() == 6 || item[6] == ':')) {
                     push(Impl::TabDebugStep::Kind::Create,
@@ -3562,6 +3751,12 @@ void Editor::updateTabDebugHook() {
                     push(Impl::TabDebugStep::Kind::Open, std::string(item.substr(5)));
                 } else if (item.rfind("activate:", 0) == 0) {
                     push(Impl::TabDebugStep::Kind::Activate, {},
+                         std::atoll(std::string(item.substr(9)).c_str()));
+                } else if (item.rfind("clicktab:", 0) == 0) {
+                    // ED-6.4: synthesize a TOP TAB BAR click on the combined
+                    // tab index (scene tabs first, then scripts) — the same
+                    // handleTabBarClick path a real left-click resolves.
+                    push(Impl::TabDebugStep::Kind::ClickTab, {},
                          std::atoll(std::string(item.substr(9)).c_str()));
                 } else if (item.rfind("close:", 0) == 0) {
                     push(Impl::TabDebugStep::Kind::Close, {},
@@ -3585,13 +3780,14 @@ void Editor::updateTabDebugHook() {
                 }
             }
             if (allParsed && !impl.tabDebugSteps.empty()) {
+                impl.tabDebugArmed = true;
                 VLK_LOG_INFO("Editor: tab-debug script armed ({} steps)",
                              impl.tabDebugSteps.size());
             } else {
                 VLK_LOG_WARN("Editor: VLK_EDITOR_TAB_DEBUG='{}' not understood (expected "
                              "'create[:NAME]'/'open:PATH'/'activate:N'/'close:N'/"
-                             "'answer:save|dont|cancel'/'markdirty'/'tabs'/'pos:NAME'/"
-                             "'wait:N'/'quit', semicolon-separated)",
+                             "'clicktab:N'/'answer:save|dont|cancel'/'markdirty'/'tabs'/"
+                             "'tree'/'pos:NAME'/'wait:N'/'quit', semicolon-separated)",
                              spec);
                 impl.tabDebugSteps.clear();
             }
@@ -3635,6 +3831,11 @@ void Editor::updateTabDebugHook() {
                 VLK_LOG_INFO("Editor: tab-debug -> activate tab {}", step.index);
                 activateTab(static_cast<int>(step.index));
                 break;
+            case Impl::TabDebugStep::Kind::ClickTab:
+                VLK_LOG_INFO("Editor: tab-debug -> click tab {} (synthetic tab-bar click)",
+                             step.index);
+                handleTabBarClick(static_cast<int>(step.index));
+                break;
             case Impl::TabDebugStep::Kind::Close:
                 VLK_LOG_INFO("Editor: tab-debug -> close tab {}", step.index);
                 requestCloseTab(static_cast<int>(step.index));
@@ -3662,6 +3863,26 @@ void Editor::updateTabDebugHook() {
                                            : std::string("suspended (serialized state)"));
                 }
                 break;
+            case Impl::TabDebugStep::Kind::Tree: {
+                // Depth-first dump of the attached tree (name + type) — the
+                // hierarchy panel's content.
+                Node* tree = scenes.currentScene();
+                if (tree == nullptr) {
+                    VLK_LOG_WARN("Editor: tab-debug tree: no active scene");
+                    break;
+                }
+                VLK_LOG_INFO("Editor: tab-debug tree of '{}' (active tab {}):",
+                             tree->name(), scenes.activeIndex());
+                const std::function<void(Node*, int)> dump = [&](Node* node, int depth) {
+                    VLK_LOG_INFO("Editor: tab-debug   {}{} ('{}')",
+                                 std::string(static_cast<size_t>(depth) * 2, ' '),
+                                 node->vlkTypeName(), node->name());
+                    for (const auto& child : node->children())
+                        dump(child.get(), depth + 1);
+                };
+                dump(tree, 0);
+                break;
+            }
             case Impl::TabDebugStep::Kind::Position: {
                 Node* target = impl.sceneRoot != nullptr
                     ? impl.sceneRoot->findChild(step.text, /*recursive=*/true)
@@ -3705,6 +3926,24 @@ void Editor::ensureBrowserRoot() {
     const std::filesystem::path root = fs::Paths::base() / "assets";
     impl.browser.setRoot(root);
     VLK_LOG_INFO("Editor: asset browser rooted at '{}'", root.string());
+}
+
+/// File > Open Project... (ED-6.3): no native file dialog — the Assets panel
+/// IS the picker. Raises + focuses the panel (a docked-away/collapsed panel
+/// made the old in-place filter change look like "nothing happened"), then
+/// pre-filters on ".vproj" (a double-click opens; the .vproj row action maps
+/// to OpenProject). The focus change is deferred to the host-window scope
+/// (pendingBrowserFocus) so it survives the menu popup stack.
+void Editor::openProjectPicker() {
+    Impl& impl = *impl_;
+    impl.showBrowser = true;
+    ensureBrowserRoot();
+    impl.browser.setFilter(".vproj");
+    std::snprintf(impl.browserFilter, sizeof(impl.browserFilter), "%s",
+                  impl.browser.filter().c_str());
+    impl.pendingBrowserFocus = true;
+    VLK_LOG_INFO("Editor: Assets panel raised + focused as the project picker "
+                 "(filtered on '.vproj') — double-click a .vproj to open it");
 }
 
 void Editor::openBrowserEntry(const BrowserRow& row) {
@@ -3779,44 +4018,132 @@ void Editor::drawBrowserPanel() {
             else
                 ImGui::TextDisabled("No matches for '%s'", impl.browser.filter().c_str());
         }
-        const float sizeColumnX = ImGui::GetWindowWidth() - 76.0f;
+        // Size column right edge, content-aware: the window width includes a
+        // vertical scrollbar (GetContentRegionAvail does not), so the sizes
+        // stay clear of it. Rows span the full width and the size Text is an
+        // id=0 item (no ButtonBehavior — it never claims hover), so clicks,
+        // double-clicks and the expand arrows work over the size area too
+        // (verified against this vendored ImGui's hover resolution: the
+        // interaction checks below run while LastItemData is still the row).
+        const float sizeColumnX = ImGui::GetCursorPosX() +
+                                  ImGui::GetContentRegionAvail().x - 76.0f;
+
+        // -- Flat pre-order tree rendering (ED-6.3 fix) ------------------------
+        // rows() is a FLAT depth-first list, so the loop owns the tree
+        // structure explicitly. openFolderDepth is the depth of the folder
+        // whose TreePush is active RIGHT NOW: the push must stay active while
+        // the following deeper rows (its descendants) draw, or they render
+        // un-indented under the wrong ID stack. collapseDepth is the depth of
+        // the most recent COLLAPSED folder: deeper rows are hidden until a
+        // row at depth <= collapseDepth ends its subtree (drawn folders never
+        // nest inside a collapsed one, so one int tracks the constraint).
+        // Folders toggle on a SINGLE click anywhere in the row (VS Code-style
+        // select+toggle — no OpenOnArrow gate); files open on double-click /
+        // Enter, as before.
+        int openFolderDepth = -1;
+        int collapseDepth = INT_MAX;
+        size_t visibleRowCount = 0;
+        std::vector<const BrowserRow*> visibleRows; // verification dump
         for (const BrowserRow& row : rows) {
+            if (row.depth > collapseDepth)
+                continue; // inside a collapsed folder: not drawn at all
+            collapseDepth = INT_MAX; // this visible row ends that constraint
+            visibleRows.push_back(&row);
+            while (openFolderDepth >= row.depth) {
+                ImGui::TreePop(); // the enclosing open subtree ended here
+                --openFolderDepth;
+            }
+
             ImGui::PushID(row.relPath.c_str());
-            ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow |
-                                       ImGuiTreeNodeFlags_SpanFullWidth;
+            ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_SpanFullWidth;
             if (row.isDirectory) {
                 flags |= ImGuiTreeNodeFlags_DefaultOpen; // small trees: expanded
             } else {
                 flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
             }
+            // The last-clicked row (Enter opens it) is highlighted.
+            if (impl.browserSelectedRow == row.relPath)
+                flags |= ImGuiTreeNodeFlags_Selected;
             const std::string label =
                 std::format("{} {}", row.isDirectory ? "[D]" : "[F]", row.name);
+            // The row's ID must be captured BEFORE TreeNodeEx pushes (the
+            // pending-toggle write below targets the exact storage key).
+            const ImGuiID rowId = ImGui::GetID("##row");
             const bool opened = ImGui::TreeNodeEx("##row", flags, "%s", label.c_str());
+            ++visibleRowCount;
 
-            // Click selects (Enter opens the selection), double-click opens.
+            // Click selects (Enter opens the selection); folders toggle here
+            // too (the TreeNode's own click handling flips its open state);
+            // double-click opens files.
             if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
                 impl.browserSelectedRow = row.relPath;
             if (!row.isDirectory && ImGui::IsItemHovered() &&
                 ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
                 openBrowserEntry(row);
 
-            // Size column (files only).
+            // Size column (files only): drawn after the interaction checks so
+            // IsItemClicked/IsItemHovered above still refer to the row item.
             if (!row.isDirectory) {
                 ImGui::SameLine();
                 ImGui::SetCursorPosX(sizeColumnX);
                 ImGui::TextDisabled("%s", formatSizeBytes(row.sizeBytes).c_str());
             }
 
-            if (row.isDirectory && opened)
-                ImGui::TreePop();
+            // Row context menu (ED-6.3): Open (files) + Copy Path — the
+            // clipboard goes through ImGui's platform hook (the GLFW backend
+            // provides it; the Window API has none of its own).
+            if (ImGui::BeginPopupContextItem("##rowContext")) {
+                if (!row.isDirectory && ImGui::MenuItem("Open"))
+                    openBrowserEntry(row);
+                if (ImGui::MenuItem("Copy Path")) {
+                    ImGui::SetClipboardText(row.path.string().c_str());
+                    VLK_LOG_INFO("Editor: copied browser path '{}'", row.path.string());
+                }
+                ImGui::EndPopup();
+            }
+
+            // The push of an OPEN folder stays active for its descendants; a
+            // COLLAPSED folder hides every deeper row until a row at its own
+            // depth (or shallower) ends its subtree.
+            if (row.isDirectory) {
+                if (opened)
+                    openFolderDepth = row.depth;
+                else
+                    collapseDepth = row.depth;
+            }
+
+            // Verification hook's toggle:N (flips the folder's stored open
+            // state — visible from the next frame, like a real click).
+            if (impl.pendingBrowserToggle == row.relPath) {
+                impl.pendingBrowserToggle.clear();
+                ImGui::GetStateStorage()->SetInt(rowId, opened ? 0 : 1);
+                VLK_LOG_INFO("Editor: browser-debug toggled folder '{}' (was {})",
+                             row.relPath, opened ? "open" : "closed");
+            }
+
             ImGui::PopID();
+        }
+        while (openFolderDepth >= 0) {
+            ImGui::TreePop(); // folders still open at the end of the listing
+            --openFolderDepth;
+        }
+        if (impl.browserDumpVisible) {
+            impl.browserDumpVisible = false;
+            VLK_LOG_INFO("Editor: browser-debug visible rows: {} of {} (filter '{}')",
+                         visibleRowCount, rows.size(), impl.browser.filter());
+            for (const BrowserRow* row : visibleRows) {
+                VLK_LOG_INFO("Editor: browser-debug   {}{} {}", row->isDirectory ? "[D]" : "[F]",
+                             std::string(static_cast<size_t>(row->depth) * 2, ' '),
+                             row->relPath);
+            }
         }
 
         // Enter opens the selected row (double-click equivalent) — but not
         // while a text field owns the keyboard (typing Enter in the filter
-        // box is not an open action).
-        if (ImGui::IsKeyPressed(ImGuiKey_Enter) && !ImGui::GetIO().WantTextInput &&
-            !impl.browserSelectedRow.empty()) {
+        // box is not an open action). Keypad Enter counts too.
+        if ((ImGui::IsKeyPressed(ImGuiKey_Enter) ||
+             ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) &&
+            !ImGui::GetIO().WantTextInput && !impl.browserSelectedRow.empty()) {
             for (const BrowserRow& row : rows) {
                 if (row.relPath == impl.browserSelectedRow) {
                     openBrowserEntry(row);
@@ -4164,6 +4491,18 @@ void Editor::updateBrowserDebugHook() {
                     push(Impl::BrowserDebugStep::Kind::Scenes);
                 } else if (item == "save") {
                     push(Impl::BrowserDebugStep::Kind::Save);
+                } else if (item == "pickproject") {
+                    // ED-6.3: the File > Open Project... picker path (raise +
+                    // focus + .vproj filter).
+                    push(Impl::BrowserDebugStep::Kind::ProjectPicker);
+                } else if (item.rfind("toggle:", 0) == 0) {
+                    // ED-6.3: flip a FOLDER row's open state (the expand/
+                    // collapse click path; the row loop applies it).
+                    push(Impl::BrowserDebugStep::Kind::Toggle, std::string(item.substr(7)));
+                } else if (item == "rows") {
+                    // ED-6.3: dump the VISIBLE rows of the next listing pass
+                    // (a collapsed folder's children are absent).
+                    push(Impl::BrowserDebugStep::Kind::Rows);
                 } else if (item.rfind("filter:", 0) == 0) {
                     push(Impl::BrowserDebugStep::Kind::Filter, std::string(item.substr(7)));
                 } else if (item.rfind("open:", 0) == 0) {
@@ -4187,9 +4526,10 @@ void Editor::updateBrowserDebugHook() {
                              impl.browserDebugSteps.size());
             } else {
                 VLK_LOG_WARN("Editor: VLK_EDITOR_BROWSER_DEBUG='{}' not understood "
-                             "(expected 'list'/'filter:TEXT'/'refresh'/'open:REL'/"
-                             "'scenes'/'scripts'/'edit:TEXT'/'save'/'texture:REL'/"
-                             "'wait:N'/'quit', semicolon-separated)",
+                             "(expected 'list'/'rows'/'toggle:FOLDER'/'filter:TEXT'/"
+                             "'refresh'/'open:REL'/'scenes'/'scripts'/'edit:TEXT'/'save'/"
+                             "'texture:REL'/'pickproject'/'wait:N'/'quit', "
+                             "semicolon-separated)",
                              spec);
                 impl.browserDebugSteps.clear();
             }
@@ -4301,6 +4641,17 @@ void Editor::updateBrowserDebugHook() {
                 ensureBrowserRoot();
                 VLK_LOG_INFO("Editor: browser-debug texture preview '{}'", step.text);
                 impl.pendingTexturePreviewPath = step.text;
+                break;
+            case Impl::BrowserDebugStep::Kind::ProjectPicker:
+                VLK_LOG_INFO("Editor: browser-debug -> open project picker");
+                openProjectPicker();
+                break;
+            case Impl::BrowserDebugStep::Kind::Toggle:
+                VLK_LOG_INFO("Editor: browser-debug -> toggle folder '{}'", step.text);
+                impl.pendingBrowserToggle = step.text;
+                break;
+            case Impl::BrowserDebugStep::Kind::Rows:
+                impl.browserDumpVisible = true; // the panel logs on its next pass
                 break;
             case Impl::BrowserDebugStep::Kind::Quit:
                 VLK_LOG_INFO("Editor: browser-debug quit");
@@ -4492,7 +4843,11 @@ void Editor::drawViewportPanel() {
     drawPlayToolbar();
     ImGui::Separator();
 
-    // -- Toolbar: gizmo operations + snap + fly camera -------------------------
+    // -- Toolbar: gizmo operations + snap --------------------------------------
+    // ED-6.5: no "Fly camera" checkbox — fly controls (RMB look, WASD+QE move,
+    // wheel dolly) are ALWAYS live while the preview image is hovered, and
+    // they move the ACTIVE camera (the scene camera when one exists and
+    // playback is off, else the editor camera).
     struct OpEntry {
         ImGuizmo::OPERATION operation;
         const char* label;
@@ -4509,17 +4864,8 @@ void Editor::drawViewportPanel() {
     }
     ImGui::Checkbox("Snap", &impl.gizmoSnap);
     ImGui::SameLine();
-
-    bool fly = impl.useEditorCamera;
-    if (ImGui::Checkbox("Fly camera", &fly))
-        setUseEditorCamera(fly);
-    ImGui::SameLine();
-    if (impl.useEditorCamera)
-        ImGui::TextDisabled("Click: select · Shift+click empty space keeps the selection · "
-                            "RMB look · WASD+QE move · Wheel dolly · Shift = x2");
-    else
-        ImGui::TextDisabled("Click: select · Shift+click empty space keeps the selection · "
-                            "enable the fly camera for look/move controls");
+    ImGui::TextDisabled("Click: select · Shift+click empty space keeps the selection · "
+                        "RMB look · WASD+QE move · Wheel dolly");
 
     ImGui::Unindent(6.0f);
     ImGui::Separator();
@@ -4534,12 +4880,32 @@ void Editor::drawViewportPanel() {
                             "rendering into an offscreen target).");
     }
 
-    // -- Editor camera -----------------------------------------------------------
-    if (impl.useEditorCamera)
-        updateEditorCamera();
-    else if (impl.renderer->activeCamera() == impl.editorCamera.get() &&
-             impl.editorCamera != nullptr)
-        impl.renderer->setCamera(findCamera(impl.sceneRoot)); // stale binding cleanup
+    // -- Camera binding (ED-6.5) --------------------------------------------------
+    // The preview renders the scene's CameraNode when one exists (and playback
+    // is off); otherwise the editor-owned camera. useEditorCamera tracks which
+    // one is bound — internal state, derived here every frame. Fly input moves
+    // the bound camera; when the editor camera becomes bound it inherits the
+    // outgoing view's pose (see updateFlyCamera).
+    if (hasPreview) {
+        CameraNode* sceneCamera = findCamera(impl.sceneRoot);
+        const bool editorCameraBound =
+            sceneCamera == nullptr || impl.playState != PlayState::Stopped;
+        if (editorCameraBound) {
+            if (!impl.useEditorCamera)
+                impl.useEditorCamera = true; // becomes bound this frame
+            if (impl.editorCamera == nullptr)
+                impl.editorCamera = std::make_unique<CameraNode>("editor-camera");
+            updateFlyCamera(impl.editorCamera.get());
+        } else {
+            impl.useEditorCamera = false;
+            updateFlyCamera(sceneCamera);
+        }
+    } else if (impl.useEditorCamera) {
+        // No preview (no target): keep the fly camera bound so the gizmo-free
+        // state is still consistent for the next frame.
+        if (impl.editorCamera != nullptr)
+            updateFlyCamera(impl.editorCamera.get());
+    }
 
     // -- Viewport picking + gizmo -----------------------------------------------------
     // Picking runs before the gizmo: the click resolves this frame and the

@@ -85,6 +85,10 @@ static PhysicsWorld* get() {
     glm::quat rotation(PhysicsBodyId id) const;
     /// Applies a world-space transform directly (kinematic bodies).
     void setKinematicTransform(PhysicsBodyId id, glm::vec3 position, glm::quat rotation);
+    /// Teleports a body to `position`/`rotation` (world space), keeping its
+    /// velocity (ED-6.2). Works for every motion type — dynamics, kinematics
+    /// and statics (activation is a no-op on statics).
+    void setBodyPose(PhysicsBodyId id, glm::vec3 position, glm::quat rotation);
 
     /// Global gravity (world-space acceleration).
     void setGravity(glm::vec3 gravity);

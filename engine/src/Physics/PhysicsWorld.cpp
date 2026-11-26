@@ -279,6 +279,13 @@ void PhysicsWorld::setKinematicTransform(PhysicsBodyId id, glm::vec3 position,
         JPH::EActivation::Activate);
 }
 
+void PhysicsWorld::setBodyPose(PhysicsBodyId id, glm::vec3 position, glm::quat rotation) {
+    // Same mechanism as the kinematic teleport (SetPositionAndRotation with
+    // activation); the dedicated entry point exists because the play-time
+    // sync (ED-6.2) teleports every motion type, not just kinematics.
+    setKinematicTransform(id, position, rotation);
+}
+
 void PhysicsWorld::setGravity(glm::vec3 gravity) {
     if (!impl_)
         return;

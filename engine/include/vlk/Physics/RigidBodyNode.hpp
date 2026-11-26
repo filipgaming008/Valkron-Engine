@@ -44,6 +44,14 @@ public:
     /// static/missing world). Exposed for scripts and tooling.
     PhysicsBodyId bodyId() const { return bodyId_; }
 
+    /// Copies the node's current transform into the body's pose (ED-6.2).
+    /// Bodies are created ONCE at scene load from the then-current transform;
+    /// edits made while stopped move the node but not the body, so a play
+    /// session would otherwise simulate from the stale load-time pose. The
+    /// editor calls this on every RigidBodyNode (dynamics AND statics) when a
+    /// play session starts. No-op for invalid/missing bodies or world.
+    void syncBodyFromNode();
+
 protected:
     void onStart() override;
     void onDestroy() override;

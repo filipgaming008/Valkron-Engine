@@ -47,4 +47,18 @@ void RigidBodyNode::onPhysicsUpdate(float) {
     invalidateTransform();
 }
 
+void RigidBodyNode::syncBodyFromNode() {
+    PhysicsWorld* world = PhysicsWorld::get();
+    if (bodyId_ == kInvalidPhysicsBody || world == nullptr)
+        return;
+    if (!world->isBodyValid(bodyId_))
+        return;
+
+    // The node transform is the source of truth (pre-play edits never reach
+    // the body on their own — the inverse of onPhysicsUpdate's body->node
+    // sync). Velocity is untouched: while stopped the simulation never steps,
+    // so the body still carries its creation-time velocity.
+    world->setBodyPose(bodyId_, local.position, local.rotation);
+}
+
 } // namespace vlk
