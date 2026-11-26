@@ -156,6 +156,15 @@ protected:
     void onRender(vlk::CommandBuffer* cmd) override {
         auto& renderer = getRenderer();
 
+        // Re-bind the scene camera every frame: the renderer's camera UBO is
+        // uploaded in beginFrame from the currently bound node, scene
+        // switches invalidate the old node (an unbound/null camera renders
+        // with an identity view), and the editor's fly camera temporarily
+        // overrides this binding in its own render pass (see
+        // Editor::updateEditorCamera).
+        renderer.setCamera(dynamic_cast<vlk::CameraNode*>(
+            getRootNode().findChild("camera", /*recursive=*/true)));
+
         if (auto* crate = findBody("crate"))
             renderer.drawMesh(cmd, crateMesh_, crate->worldMatrix(),
                               crateMaterials_[crateColorIndex_]);

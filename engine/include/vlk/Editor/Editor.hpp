@@ -2,10 +2,13 @@
 
 #include "vlk/Core/Defines.hpp"
 
+#include <glm/glm.hpp>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace vlk {
 
@@ -13,6 +16,7 @@ class Window;
 class Renderer;
 class CommandBuffer;
 class Node;
+class TransformNode;
 class SerializeNode;
 
 /// Editor shell (milestone B): a Dear ImGui dockspace overlaying the
@@ -33,6 +37,20 @@ class SerializeNode;
 /// While the editor has the mouse/keyboard (ImGui capture), the application
 /// is expected to gate game input via wantsMouse()/wantsKeyboard(), and
 /// simulation via playing().
+///
+/// Milestone C adds the editing capabilities on top of the shell:
+///  - Viewport panel: live camera preview (the scene pass's offscreen
+///    "scene_color" target displayed via ImGui::Image) with a letterboxed
+///    image, gizmo operation toolbar and an optional editor fly camera.
+///  - Editor camera: a standalone CameraNode owned by the editor (never
+///    attached to the scene tree). While "Fly camera" is checked it replaces
+///    the application's camera binding (right-mouse look, WASD+QE fly,
+///    wheel dolly); releasing the toggle restores the scene camera.
+///  - Gizmos: ImGuizmo translate/rotate/scale on the selected TransformNode
+///    (world-space manipulation converted back to local space).
+///  - Undo/redo: transform edits (gizmo drags + inspector widgets) and node
+///    deletions (serialized-subtree snapshots), Ctrl+Z/Ctrl+Y, history cap.
+///  - Scene files: Save Scene As... modal and New Scene (untitled.scene).
 class VLK_API Editor {
 public:
     Editor();
@@ -76,6 +94,14 @@ public:
     bool playing() const;
     void setPlaying(bool playing);
 
+    // -- Editor camera ---------------------------------------------------------
+    /// The viewport's fly camera state. While on, the editor binds its own
+    /// standalone CameraNode to the renderer every frame (overriding the
+    /// application's camera); turning it off restores the scene's camera.
+    /// Gizmos are available either way (they use the active camera's matrices).
+    bool useEditorCamera() const;
+    void setUseEditorCamera(bool enabled);
+
     /// Invoked on File -> Quit. Application::run wires this to quit().
     void setQuitCallback(std::function<void()> callback);
 
@@ -99,12 +125,23 @@ private:
     void drawNodeDragDrop(Node* node);
     void addChild(Node* parent, const std::string& typeName);
     void drawInspectorPanel();
-    bool drawInspectorValue(const char* label, SerializeNode& value);
+    bool drawInspectorValue(const char* label, SerializeNode& value, Node* node);
     void restartRigidBody(Node* node);
+
+    // -- Viewport (milestone C) -------------------------------------------------
+    /// Wraps the scene target's color view into an ImGui texture (cached per
+    /// target generation). Returns false while no preview target exists; on
+    /// success fills outRect = {x, y, width, height} of the displayed image.
+    bool refreshViewportPreview(float outRect[4]);
+    void updateEditorCamera();
+    void drawViewportGizmo();
+    void applyManipulatedWorld(TransformNode& node, const glm::mat4& manipulatedWorld);
+
     void drawViewportPanel();
     void drawStatsPanel();
     void requestNewScene();
     void saveCurrentScene();
+    void saveSceneAs(std::string_view relativePath);
 };
 
 } // namespace vlk

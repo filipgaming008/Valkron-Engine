@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vlk/Core/Defines.hpp"
+#include "vlk/Core/FileSystem.hpp"
 #include "vlk/Node/Node.hpp"
 
 #include <filesystem>
@@ -56,6 +57,10 @@ public:
     /// Source path of the currently loaded scene (empty when none was loaded
     /// or the app built its tree directly). Save Scene writes back here.
     const std::filesystem::path& currentScenePath() const { return currentScenePath_; }
+    /// Re-points Save Scene after an editor "Save Scene As...".
+    void setCurrentScenePath(const std::filesystem::path& path) {
+        currentScenePath_ = fs::normalized(path.string());
+    }
 
 private:
     SceneManager() = default;

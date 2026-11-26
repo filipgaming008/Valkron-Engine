@@ -9,6 +9,7 @@
 #include "vlk/Render/Camera.hpp"
 #include "vlk/Render/Material.hpp"
 #include "vlk/Render/Mesh.hpp"
+#include "vlk/UI/UIRenderer.hpp"
 #include "vlk/Render/MeshLoader.hpp"
 #include "vlk/Render/RenderPipeline.hpp"
 
@@ -1706,6 +1707,12 @@ void Renderer::endFrame() {
     const uint32_t frame = impl.frameIndex;
     const std::vector<RenderPassDesc>& passes = impl.pipeline.passes();
 
+    // Game UI overlay (single-pass pipelines): draw widget quads + text
+    // before ImGui so editor panels layer above the game UI.
+    if (passes.size() == 1 && UIRenderer::get().initialized()) {
+        UIRenderer::get().record(commandBuffer);
+    }
+
     // Editor overlay (single-pass pipelines): the first scene pass IS the
     // final swapchain pass — record the pending ImGui draw data on top of the
     // application geometry before it ends.
@@ -1772,6 +1779,11 @@ void Renderer::endFrame() {
                                         0, nullptr);
             }
             vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+        }
+
+        // Game UI overlay: draw before ImGui so the editor sits above it.
+        if (index + 1 == passes.size() && UIRenderer::get().initialized()) {
+            UIRenderer::get().record(commandBuffer);
         }
 
         // Editor overlay: the final pass is the swapchain pass (validated) —
@@ -2364,6 +2376,29 @@ bool Renderer::getImGuiBackendInfo(ImGuiBackendInfo& out) const {
     out.apiVersion = Impl::kVulkanApiVersion;
     out.runtimeGeneration = impl.runtimeGeneration;
     return true;
+}
+
+bool Renderer::getOffscreenView(std::string_view targetName, OffscreenViewInfo& out) const {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::getOffscreenView called before init");
+        return false;
+    }
+
+    Impl& impl = *impl_;
+    const int32_t index = impl.indexOfTarget(targetName);
+    if (index < 0)
+        return false;
+    const render::OffscreenTarget& target = impl.offscreenTargets[static_cast<size_t>(index)];
+    out.imageView = target.view;
+    out.sampler = target.sampler;
+    out.generation = impl.runtimeGeneration;
+    out.width = target.extent.width;
+    out.height = target.extent.height;
+    return true;
+}
+
+const CameraNode* Renderer::activeCamera() const {
+    return impl_ != nullptr ? impl_->camera : nullptr;
 }
 
 void Renderer::setOverlayFinalPass(bool overlay) {

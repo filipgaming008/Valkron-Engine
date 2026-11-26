@@ -14,7 +14,7 @@ target_link_libraries(Sandbox PRIVATE Valkron::Valkron)
 
 find_program(GLSLANG_VALIDATOR glslangValidator)
 
-set(VLK_SHADER_SOURCES triangle.vert triangle.frag post.vert post.frag mesh.vert mesh.frag)
+set(VLK_SHADER_SOURCES triangle.vert triangle.frag post.vert post.frag mesh.vert mesh.frag ui.vert ui.frag)
 set(VLK_SPV_OUTPUTS)
 
 if(GLSLANG_VALIDATOR)

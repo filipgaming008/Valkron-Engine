@@ -3,13 +3,18 @@
 #include "vlk/Core/Defines.hpp"
 #include "vlk/Event/EventBus.hpp"
 #include "vlk/Node/TransformNode.hpp"
+#include "vlk/Serialize/Serialize.hpp"
 
 #include <glm/glm.hpp>
 
 #include <algorithm>
+#include <memory>
 #include <string>
 
 namespace vlk {
+
+class Font;     // vlk/UI/Text.hpp
+class UIBatch;  // vlk/UI/UIRenderer.hpp
 
 /// 2D axis-aligned rectangle in pixels (UI space, origin top-left).
 struct VLK_API UIRect {
@@ -87,6 +92,18 @@ public:
         vlkSerializeWidget(s);
     }
 
+    /// Paint hook (milestone D): appends this widget's visuals to `batch` in
+    /// top-left pixel coordinates. The default paints one quad with `color`;
+    /// subclasses extend or override it (text via batch.addText). Only
+    /// called for visible widgets, in tree order (parents first).
+    virtual void onPaint(UIBatch& batch);
+
+    /// Renderer-free paint traversal: lays out every widget under (or equal
+    /// to) `widgetRoot` against `framebufferSize` and paints the visible
+    /// ones into `batch` in tree order. UIRenderer::buildFrame drives this
+    /// with its GPU-bound batch; tests can pass any UIBatch fake.
+    static void paintWidgets(Node& widgetRoot, glm::vec2 framebufferSize, UIBatch& batch);
+
 protected:
     void onStart() override;
     void onDestroy() override;
@@ -94,6 +111,8 @@ protected:
     virtual void onFocusChanged() {}
 
 private:
+    static void paintWidgetChildren(Node& node, const UIRect& parentRect, UIBatch& batch);
+
     EventBus::Connection mouseMoved_;
     EventBus::Connection mousePressed_;
     EventBus::Connection mouseReleased_;
@@ -120,6 +139,7 @@ public:
     void onMouseUp(glm::vec2 point) override;
     void onFocusChanged() override;
     void accept() override;
+    void onPaint(UIBatch& batch) override;
 
 protected:
     void onStart() override;
@@ -138,6 +158,13 @@ public:
 
     void onMouseUp(glm::vec2 point) override;
     void accept() override;
+    void onPaint(UIBatch& batch) override;
+
+    void vlkSerializeProperties(Serializer& s) override {
+        TransformNode::vlkSerializeProperties(s);
+        vlkSerializeWidget(s);
+        s.field("checked", checked);
+    }
 
 protected:
     void onStart() override;
@@ -162,6 +189,13 @@ public:
     void setValue(float newValue, bool emit = true);
     /// Maps a point within the rect to a 0..1 value.
     float valueAtPoint(glm::vec2 point) const;
+    void onPaint(UIBatch& batch) override;
+
+    void vlkSerializeProperties(Serializer& s) override {
+        TransformNode::vlkSerializeProperties(s);
+        vlkSerializeWidget(s);
+        s.field("value", value);
+    }
 
 protected:
     void onStart() override;
@@ -182,6 +216,40 @@ public:
     glm::vec4 fillColor{0.36f, 0.72f, 0.42f, 1.0f};
 
     void setValue(float newValue) { value = std::clamp(newValue, 0.0f, 1.0f); }
+    void onPaint(UIBatch& batch) override;
+
+    void vlkSerializeProperties(Serializer& s) override {
+        TransformNode::vlkSerializeProperties(s);
+        vlkSerializeWidget(s);
+        s.field("value", value);
+    }
+};
+
+/// Text widget: draws `text` with its top-left at the rect origin, scaled
+/// from the font's baked pixel height to `fontSize`. Uses the UI renderer's
+/// default font unless `font` is set. Labels paint no background; `color`
+/// only affects them when a subclass/custom paint draws it.
+class VLK_API Label final : public WidgetNode {
+public:
+    VLK_NODE_TYPE(Label, "Label")
+    using WidgetNode::WidgetNode;
+
+    std::string text = "Label";
+    float fontSize = 24.0f;
+    glm::vec4 textColor{1.0f, 1.0f, 1.0f, 1.0f};
+    /// Explicit font override; nullptr defers to UIBatch::font() (the UI
+    /// renderer's default font). Not serialized.
+    std::shared_ptr<Font> font;
+
+    void onPaint(UIBatch& batch) override;
+
+    void vlkSerializeProperties(Serializer& s) override {
+        TransformNode::vlkSerializeProperties(s);
+        vlkSerializeWidget(s);
+        s.field("text", text);
+        s.field("fontSize", fontSize);
+        s.field("textColor", textColor);
+    }
 };
 
 } // namespace vlk

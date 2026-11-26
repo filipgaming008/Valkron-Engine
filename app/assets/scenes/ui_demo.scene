@@ -1,0 +1,64 @@
+{
+    "scene": {
+        "type": "TransformNode",
+        "name": "ui-demo-scene",
+        "children": [
+            {
+                "type": "Panel",
+                "name": "hud-panel",
+                "anchors": [0.0, 0.0, 1.0, 1.0],
+                "offsets": [0.0, 0.0, 0.0, 0.0],
+                "color": [0.08, 0.10, 0.14, 0.85],
+                "children": [
+                    {
+                        "type": "Label",
+                        "name": "title",
+                        "anchors": [0.5, 0.0, 0.5, 0.0],
+                        "offsets": [-100.0, 24.0, 100.0, 60.0],
+                        "text": "Valkron UI",
+                        "fontSize": 36.0,
+                        "textColor": [1.0, 1.0, 1.0, 1.0]
+                    },
+                    {
+                        "type": "Button",
+                        "name": "click-me",
+                        "anchors": [0.5, 0.0, 0.5, 0.0],
+                        "offsets": [-90.0, 96.0, 90.0, 148.0],
+                        "focusable": true
+                    },
+                    {
+                        "type": "CheckBox",
+                        "name": "enable-shadows",
+                        "anchors": [0.5, 0.0, 0.5, 0.0],
+                        "offsets": [-90.0, 176.0, -50.0, 216.0],
+                        "checked": true
+                    },
+                    {
+                        "type": "Slider",
+                        "name": "volume",
+                        "anchors": [0.5, 0.0, 0.5, 0.0],
+                        "offsets": [-150.0, 248.0, 150.0, 272.0],
+                        "value": 0.65,
+                        "focusable": true
+                    },
+                    {
+                        "type": "ProgressBar",
+                        "name": "loading",
+                        "anchors": [0.5, 0.0, 0.5, 0.0],
+                        "offsets": [-150.0, 304.0, 150.0, 328.0],
+                        "value": 0.4
+                    },
+                    {
+                        "type": "Label",
+                        "name": "hint",
+                        "anchors": [0.5, 1.0, 0.5, 1.0],
+                        "offsets": [-150.0, -40.0, 150.0, -16.0],
+                        "text": "Click, toggle, drag.",
+                        "fontSize": 18.0,
+                        "textColor": [0.8, 0.84, 0.9, 1.0]
+                    }
+                ]
+            }
+        ]
+    }
+}

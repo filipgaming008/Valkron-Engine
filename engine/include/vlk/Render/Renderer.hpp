@@ -150,6 +150,31 @@ public:
     /// editor's ImGui backend init. False before init.
     bool getImGuiBackendInfo(ImGuiBackendInfo& out) const;
 
+    /// Opaque handle bundle for an offscreen target's color attachment,
+    /// handed to the editor for its ImGui viewport preview (the editor wraps
+    /// it into an ImGui_ImplVulkan_AddTexture descriptor set — no Vulkan
+    /// types leak across this API).
+    struct OffscreenViewInfo {
+        void* imageView = nullptr;  // VkImageView of the color attachment
+        void* sampler = nullptr;    // the target's sampler (as used by post inputs)
+        /// Pass-runtime generation the view belongs to (target identity —
+        /// consumers re-wrap when this changes).
+        uint32_t generation = 0;
+        uint32_t width = 0;         // target extent (aspect ratio / letterbox)
+        uint32_t height = 0;
+    };
+
+    /// Fills `out` with the color view/sampler of the named offscreen target
+    /// (a target named by one of the active pipeline's passes). False when no
+    /// such target exists (e.g. the default single-pass pipeline).
+    bool getOffscreenView(std::string_view targetName, OffscreenViewInfo& out) const;
+
+    /// The camera node currently bound for the scene pass's camera UBO (the
+    /// last pointer handed to setCamera()), or nullptr before the first bind.
+    /// The editor reads this to remember/restore the application's camera
+    /// around its own fly camera, and to build gizmo matrices from it.
+    const CameraNode* activeCamera() const;
+
     /// Switches the final swapchain pass between clear-on-begin (default) and
     /// overlay mode: loadOp LOAD + initialLayout PRESENT_SRC so content drawn
     /// in the same pass lands on top of the previous frame's presented image.

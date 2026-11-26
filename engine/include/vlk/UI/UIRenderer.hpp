@@ -1,0 +1,120 @@
+#pragma once
+
+#include "vlk/Core/Defines.hpp"
+#include "vlk/UI/Text.hpp"
+#include "vlk/UI/Widget.hpp"
+
+#include <glm/glm.hpp>
+
+#include <array>
+#include <cstddef>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace vlk {
+
+class Renderer;
+
+/// Abstract per-frame accumulator that widget paint hooks append to. The
+/// production implementation lives inside UIRenderer (GPU ring buffer);
+/// tests can fake it to exercise widget painting headless.
+///
+/// A frame's output is two draws against one shared vertex buffer:
+///   1. solid quads (sampled from a 1x1 white texture — color passes
+///      through),
+///   2. glyph runs (each sampled from its Font's coverage atlas).
+class VLK_API UIBatch {
+public:
+    virtual ~UIBatch() = default;
+
+    /// Appends one textured quad: exactly 6 vertices (TL, TR, BR / TL, BR,
+    /// BL — triangle list, culling off). Callers should use addRect unless
+    /// they need custom UVs.
+    virtual void addQuad(std::array<UIVertex, 6> quad) = 0;
+
+    /// Appends a run of glyph vertices that must sample `font`'s atlas.
+    /// `vertices` is a flat list of 6-vertex glyph quads (see
+    /// Font::appendTextQuads).
+    virtual void addGlyphRun(Font& font, std::span<const UIVertex> vertices) = 0;
+
+    /// The font text widgets fall back to when they carry no explicit font.
+    /// Null means "no text rendering available" (labels draw nothing).
+    virtual Font* font() const { return nullptr; }
+
+    // -- Convenience builders (non-virtual) ----------------------------------
+
+    /// Solid color quad over `rect` (skipped when either dimension is <= 0).
+    /// UVs point at the white texture's texel center.
+    void addRect(const UIRect& rect, const glm::vec4& color);
+
+    /// Text into the batch: bakes the glyph quads for `text` (top-left at
+    /// `topLeft`, scaled by `scale`) and routes them to addGlyphRun.
+    void addText(Font& font, std::string_view text, glm::vec2 topLeft,
+                 const glm::vec4& color, float scale = 1.0f);
+};
+
+/// Game-UI batch renderer (milestone D). Owns every Vulkan object it needs
+/// (pipeline, sampler descriptor sets, ring vertex buffer, glyph atlases) so
+/// the Renderer facade stays untouched; it only consumes the facade's
+/// ImGuiBackendInfo handshake (device/queue/final render pass) and records
+/// into the command buffer the renderer opens for its final pass.
+///
+/// Frame flow:
+///   1. init(Renderer&)            once, after the renderer is initialized.
+///   2. buildFrame(root, fbSize)   once per frame, AFTER beginFrame()
+///                                 returned a command buffer (the vertex
+///                                 ring slices align with the renderer's
+///                                 frames in flight) and BEFORE endFrame().
+///   3. record(nativeCmd)          inside the open FINAL pass — wired by the
+///                                 renderer's endFrame right after the ImGui
+///                                 overlay (integration note: two 2-line
+///                                 hooks in Renderer::endFrame).
+///   4. shutdown()                 before the renderer shuts down.
+class VLK_API UIRenderer {
+public:
+    static UIRenderer& get();
+
+    UIRenderer(const UIRenderer&) = delete;
+    UIRenderer& operator=(const UIRenderer&) = delete;
+
+    /// Creates the GPU runtime against the renderer's final swapchain pass
+    /// (from getImGuiBackendInfo). Returns false when the renderer is not
+    /// initialized or the UI shaders were not compiled (UI stays unavailable;
+    /// the app keeps running).
+    bool init(Renderer& renderer);
+
+    /// Tears the GPU runtime down (device idle first). Safe to call on an
+    /// uninitialized or already shut down UIRenderer.
+    void shutdown();
+
+    bool initialized() const { return impl_ != nullptr; }
+
+    /// Lays out + paints the widget tree into this frame's batch (quads for
+    /// widget rects, glyph runs for text) and uploads the vertices into the
+    /// ring slice this frame's record() will draw. No-op when not
+    /// initialized. Call exactly once per submitted frame, after
+    /// beginFrame() succeeded (see the class comment for the ring contract).
+    void buildFrame(Node& widgetRoot, glm::vec2 framebufferSize);
+
+    /// Records the built frame into an open render pass. `commandBufferNative`
+    /// is the raw VkCommandBuffer the renderer opened its FINAL pass with.
+    /// Must be called between the pass's begin/end; draws on top of whatever
+    /// was rendered before it. No-op when uninitialized or when buildFrame
+    /// produced nothing.
+    void record(void* commandBufferNative);
+
+    /// The shared default font ("fonts/DejaVuSans.ttf" baked at 32 px),
+    /// baked + uploaded on first use. nullptr when the asset is missing.
+    std::shared_ptr<Font> defaultFont();
+
+private:
+    UIRenderer() = default;
+    ~UIRenderer();
+
+    struct Impl;
+    Impl* impl_ = nullptr;
+};
+
+} // namespace vlk

@@ -108,6 +108,7 @@ add_library(vlk_imgui STATIC
     vendor/imgui/imgui_widgets.cpp
     vendor/imgui/backends/imgui_impl_glfw.cpp
     vendor/imgui/backends/imgui_impl_vulkan.cpp
+    vendor/imguizmo/src/ImGuizmo.cpp
 )
 target_include_directories(vlk_imgui SYSTEM PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/imgui"

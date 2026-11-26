@@ -21,6 +21,7 @@
 #include "vlk/Render/Camera.hpp"
 #include "vlk/Render/MeshNode.hpp"
 #include "vlk/Render/Renderer.hpp"
+#include "vlk/UI/UIRenderer.hpp"
 #include "vlk/Scene/SceneManager.hpp"
 #include "vlk/Window/Window.hpp"
 
@@ -118,6 +119,7 @@ int Application::run() {
     registerNodeType<CheckBox>();
     registerNodeType<Slider>();
     registerNodeType<ProgressBar>();
+    registerNodeType<Label>();
     registerScriptType<LuaScript>();
 
     // Scripts reach engine systems through the process-wide host context.
@@ -131,6 +133,9 @@ int Application::run() {
         Window::shutdownPlatformGLFW();
         return 2;
     }
+
+    // Game UI renderer (widget quads + text into the final pass).
+    UIRenderer::get().init(*systems_->renderer);
 
     // Internal event wiring: window close + resize routing.
     systems_->windowClosed = getBus().subscribe<WindowClosed>(
@@ -207,6 +212,16 @@ int Application::run() {
         // UI records after the app's draws; endFrame() places its draw data
         // into the final swapchain pass.
         if (CommandBuffer* cmd = systems_->renderer->beginFrame()) {
+            // Game UI batch build: widget quads + glyph text for this frame
+            // (ring buffer is sliced per frame in flight — must run before
+            // endFrame on every successful acquire).
+            uint32_t uiWidth = 0;
+            uint32_t uiHeight = 0;
+            systems_->window->framebufferSize(uiWidth, uiHeight);
+            UIRenderer::get().buildFrame(*rootNode_,
+                                         {static_cast<float>(uiWidth),
+                                          static_cast<float>(uiHeight)});
+
             onRender(cmd);
             MeshNode::renderTree(*systems_->renderer, cmd, *rootNode_);
             if (systems_->editor)
@@ -238,6 +253,8 @@ int Application::run() {
         systems_->editor.reset();
     }
     systems_->physics->shutdown();
+    // Game UI teardown precedes the renderer (owns Vulkan objects against it).
+    UIRenderer::get().shutdown();
     systems_->renderer->shutdown();
     systems_->input->shutdown();
     systems_->window->destroy();

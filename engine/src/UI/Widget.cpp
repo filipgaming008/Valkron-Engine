@@ -5,6 +5,7 @@
 #include "vlk/Event/EventBus.hpp"
 #include "vlk/Event/EngineEvents.hpp"
 #include "vlk/Serialize/Serialize.hpp"
+#include "vlk/UI/UIRenderer.hpp"
 
 #include <algorithm>
 
@@ -83,6 +84,107 @@ void WidgetNode::vlkSerializeWidget(Serializer& s) {
     s.field("focusable", focusable);
 }
 
+// -- Painting (milestone D) -----------------------------------------------------
+
+/// Default visuals: one quad covering the widget rect with the widget color.
+/// The uv points at the center of the batch's white texture so the fragment
+/// coverage is 1 and the color passes through unmodified.
+void WidgetNode::onPaint(UIBatch& batch) {
+    batch.addRect(rect, color);
+}
+
+void WidgetNode::paintWidgets(Node& widgetRoot, const glm::vec2 framebufferSize,
+                              UIBatch& batch) {
+    const UIRect screen{0.0f, 0.0f, framebufferSize.x, framebufferSize.y};
+
+    if (auto* rootWidget = dynamic_cast<WidgetNode*>(&widgetRoot)) {
+        rootWidget->layout(screen);
+        if (rootWidget->visible)
+            rootWidget->onPaint(batch);
+        paintWidgetChildren(*rootWidget, rootWidget->rect, batch);
+        return;
+    }
+    paintWidgetChildren(widgetRoot, screen, batch);
+}
+
+/// Recursive helper: lays out the direct widget children of `node` against
+/// `parentRect`, paints them, then descends. Non-widget containers are
+/// traversed transparently so widgets nested inside plain nodes still paint
+/// (laid out against the nearest ancestor widget's rect).
+void WidgetNode::paintWidgetChildren(Node& node, const UIRect& parentRect, UIBatch& batch) {
+    node.forEachChild(
+        [&](Node& child) {
+            if (auto* widget = dynamic_cast<WidgetNode*>(&child)) {
+                // Widgets laid out by an ancestor's layout() pass are already
+                // correct; re-running is idempotent and covers widgets whose
+                // ancestors skip layout (non-widget containers).
+                widget->layout(parentRect);
+                if (widget->visible)
+                    widget->onPaint(batch);
+                paintWidgetChildren(*widget, widget->rect, batch);
+            } else {
+                paintWidgetChildren(child, parentRect, batch);
+            }
+        },
+        /*recursive=*/false);
+}
+
+void Button::onPaint(UIBatch& batch) {
+    // 2px darker border, then the state-driven fill.
+    batch.addRect(rect, glm::vec4(color.r * 0.55f, color.g * 0.55f, color.b * 0.55f, color.a));
+    constexpr float border = 2.0f;
+    if (rect.width > border * 2.0f && rect.height > border * 2.0f)
+        batch.addRect(UIRect{rect.x + border, rect.y + border, rect.width - border * 2.0f,
+                             rect.height - border * 2.0f},
+                      color);
+}
+
+void CheckBox::onPaint(UIBatch& batch) {
+    batch.addRect(rect, color);
+    if (!checked)
+        return;
+    // White inner check mark, inset ~25% from the box edges.
+    const float insetX = rect.width * 0.25f;
+    const float insetY = rect.height * 0.25f;
+    batch.addRect(UIRect{rect.x + insetX, rect.y + insetY, rect.width - insetX * 2.0f,
+                         rect.height - insetY * 2.0f},
+                  {0.94f, 0.96f, 0.98f, 1.0f});
+}
+
+void Slider::onPaint(UIBatch& batch) {
+    batch.addRect(rect, trackColor);
+
+    const float fillWidth = rect.width * value;
+    if (fillWidth > 0.0f)
+        batch.addRect(UIRect{rect.x, rect.y, fillWidth, rect.height}, fillColor);
+
+    // Thumb: a half-height square centered on the fill's leading edge.
+    const float thumbWidth = std::max(8.0f, rect.height * 0.5f);
+    if (rect.width > thumbWidth) {
+        const float thumbX = std::clamp(rect.x + fillWidth - thumbWidth * 0.5f, rect.x,
+                                        rect.x + rect.width - thumbWidth);
+        batch.addRect(UIRect{thumbX, rect.y, thumbWidth, rect.height},
+                      {0.92f, 0.94f, 0.97f, 1.0f});
+    }
+}
+
+void ProgressBar::onPaint(UIBatch& batch) {
+    batch.addRect(rect, color); // the track is the widget color
+    const float fillWidth = rect.width * value;
+    if (fillWidth > 0.0f)
+        batch.addRect(UIRect{rect.x, rect.y, fillWidth, rect.height}, fillColor);
+}
+
+void Label::onPaint(UIBatch& batch) {
+    Font* usedFont = font.get();
+    if (usedFont == nullptr)
+        usedFont = batch.font(); // the batch's default font (null headless)
+    if (usedFont == nullptr || !usedFont->valid() || text.empty())
+        return;
+    const float scale = fontSize / usedFont->pixelHeight();
+    batch.addText(*usedFont, text, {rect.x, rect.y}, textColor, scale);
+}
+
 // -- Button ---------------------------------------------------------------------
 
 void Button::onStart() {
@@ -96,7 +198,7 @@ void Button::onMouseDown(glm::vec2) {
     updateColor();
 }
 
-void Button::onMouseUp(glm::vec2 point) {
+void Button::onMouseUp(glm::vec2) {
     const bool wasPressed = pressed;
     pressed = false;
     updateColor();

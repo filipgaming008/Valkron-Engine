@@ -19,12 +19,22 @@
 #include <backends/imgui_impl_glfw.h>
 #include <backends/imgui_impl_vulkan.h>
 
+// ImGuizmo (compiled into the vlk_imgui static target). Relative include: the
+// vendored source directory is not on the engine's include path.
+#include "../../vendor/imguizmo/src/ImGuizmo.h"
+
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <glm/gtc/type_ptr.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
+#include <cfloat>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <string>
@@ -49,6 +59,13 @@ void editorCheckVkResult(VkResult result) {
 
 /// Drag&drop payload type for Node* pointers exchanged between hierarchy rows.
 constexpr const char* kNodePayloadType = "VLK_NODE_PTR";
+
+/// Offscreen target the scene pass renders into (the sample app's render
+/// pipeline manifest); displayed as the Viewport panel's camera preview.
+constexpr const char* kSceneColorTarget = "scene_color";
+
+/// Undo/redo history cap (entries).
+constexpr size_t kHistoryLimit = 64;
 
 /// Node types offered by the hierarchy's Add Child menu (sorted for a stable
 /// menu order; the registry is fully populated before the first editor frame).
@@ -98,6 +115,62 @@ CameraNode* findCamera(Node* root) {
     return nullptr;
 }
 
+// -- Transform edit state (undo/redo) ------------------------------------------
+
+/// Local-space transform snapshot of a TransformNode (position/rotation/
+/// scale) — the unit the editor's history stores and restores.
+struct TransformState {
+    glm::vec3 position{0.0f};
+    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec3 scale{1.0f};
+};
+
+TransformState captureTransform(const TransformNode& node) {
+    return {node.local.position, node.local.rotation, node.local.scale};
+}
+
+void applyTransformState(TransformNode& node, const TransformState& state) {
+    node.setPosition(state.position);
+    node.setRotation(state.rotation);
+    node.setScale(state.scale);
+}
+
+bool sameTransform(const TransformState& a, const TransformState& b) {
+    constexpr float epsilon = 1e-6f;
+    const glm::bvec3 positionEqual = glm::epsilonEqual(a.position, b.position, epsilon);
+    const glm::bvec3 scaleEqual = glm::epsilonEqual(a.scale, b.scale, epsilon);
+    const bool rotationEqual = glm::epsilonEqual(a.rotation.x, b.rotation.x, epsilon) &&
+                               glm::epsilonEqual(a.rotation.y, b.rotation.y, epsilon) &&
+                               glm::epsilonEqual(a.rotation.z, b.rotation.z, epsilon) &&
+                               glm::epsilonEqual(a.rotation.w, b.rotation.w, epsilon);
+    return glm::all(positionEqual) && glm::all(scaleEqual) && rotationEqual;
+}
+
+/// Decomposes a column-major transform matrix into translation/rotation/
+/// scale. False for degenerate (zero) scale columns — the rotation cannot be
+/// recovered there and the caller leaves the node untouched.
+bool decomposeTransform(const glm::mat4& matrix, TransformState& out) {
+    out.position = glm::vec3(matrix[3]);
+    const glm::vec3 column0(matrix[0]);
+    const glm::vec3 column1(matrix[1]);
+    const glm::vec3 column2(matrix[2]);
+    out.scale = {glm::length(column0), glm::length(column1), glm::length(column2)};
+    if (out.scale.x < 1e-6f || out.scale.y < 1e-6f || out.scale.z < 1e-6f)
+        return false;
+    // GLM mat4 columns are the scaled, rotated basis vectors; normalizing
+    // them rebuilds the rotation (glm::mat3's vec3 constructor takes columns).
+    const glm::mat3 rotation(column0 / out.scale.x, column1 / out.scale.y,
+                             column2 / out.scale.z);
+    out.rotation = glm::normalize(glm::quat_cast(rotation));
+    return true;
+}
+
+/// The inspector only snapshots position/rotation/scale widgets (the
+/// TransformNode keys); other numeric triples don't touch the transform.
+bool isTransformKey(std::string_view label) {
+    return label == "position" || label == "rotation" || label == "scale";
+}
+
 /// Every element of `node` (array) is a number.
 bool isNumericArray(const SerializeNode& node) {
     if (!node.isArray())
@@ -128,6 +201,70 @@ struct Editor::Impl {
     bool playing = true;
     std::function<void()> quitCallback;
 
+    // -- Editor camera (milestone C) ---------------------------------------------
+    /// Standalone camera the editor owns while "Fly camera" is on. Never
+    /// attached to the scene tree (it must not be ticked/rendered/serialized
+    /// by the scene), so it is not started either — only its transform and
+    /// projection parameters matter for view()/projection().
+    std::unique_ptr<CameraNode> editorCamera;
+    bool useEditorCamera = false;
+    /// First activation inherits the currently bound camera's pose so the
+    /// preview does not jump when the toggle goes on.
+    bool editorCameraInitialized = false;
+    float editorYaw = 0.0f;   // radians around +Y
+    float editorPitch = 0.0f; // radians; positive looks up
+    float flySpeed = 4.0f;    // m/s (Shift doubles it, wheel dollies)
+
+    // -- Viewport preview ----------------------------------------------------------
+    /// ImGui texture wrapping the scene target's color view (built via
+    /// ImGui_ImplVulkan_AddTexture in this TU — the renderer never includes
+    /// imgui headers). Re-wrapped when the renderer's pass runtime is rebuilt
+    /// (generation counter) or the view pointer changes.
+    struct ViewportPreview {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        void* imageView = nullptr;
+        uint32_t generation = 0;
+        uint32_t width = 0;  // target extent (aspect + gizmo projection)
+        uint32_t height = 0;
+    };
+    ViewportPreview preview;
+    /// The preview image rect within the viewport window, recorded every
+    /// frame (gizmo SetRect + camera input hit-testing).
+    ImVec2 imageMin{0.0f, 0.0f};
+    ImVec2 imageSize{0.0f, 0.0f};
+    bool imageHovered = false;
+
+    // -- Gizmos ---------------------------------------------------------------------
+    ImGuizmo::OPERATION gizmoOperation = ImGuizmo::TRANSLATE;
+    bool gizmoSnap = false;
+    bool gizmoDragging = false; // an ImGuizmo drag is in progress (any frame with a delta)
+
+    // -- Undo/redo ------------------------------------------------------------------
+    /// History entries; [0, historyCursor) are undoable, [historyCursor, end)
+    /// are redoable. Transform entries store before/after local transforms;
+    /// Delete entries store the serialized subtree + parent + child index so
+    /// undo can re-create the node (redo re-queues the deferred delete).
+    struct HistoryEntry {
+        enum class Kind { Transform, Delete };
+        Kind kind = Kind::Transform;
+        Node* node = nullptr; // Transform: edited node; Delete: deleted node
+        // Transform edit
+        TransformState before{};
+        TransformState after{};
+        // Node deletion
+        Node* parent = nullptr;
+        size_t childIndex = 0;
+        SerializeNode serialized;
+    };
+    std::vector<HistoryEntry> history;
+    size_t historyCursor = 0;
+
+    /// In-flight transform edit: opened at drag start / widget activation,
+    /// committed into history when the interaction ends. One at a time.
+    bool editPending = false;
+    Node* editPendingNode = nullptr;
+    TransformState editPendingBefore{};
+
     // -- ImGui Vulkan backend ----------------------------------------------------
     /// Kept alive: PipelineInfoMain.RenderPass is rewritten and the main
     /// pipeline re-created when the renderer rebuilds its pass runtime (the
@@ -148,6 +285,10 @@ struct Editor::Impl {
     bool editedThisFrame = false;    // any widget wrote back into the tree
     bool commitPhysicsNow = false;   // an edit was deactivated (drag released)
     bool physicsEditPending = false; // RigidBody edits awaiting a body restart
+    bool inspectorDeactivated = false; // a transform widget drag ended this frame
+
+    // -- Scene save-as modal --------------------------------------------------------
+    char saveAsPath[256] = "";
 
     // -- Deferred hierarchy operations -------------------------------------------
     struct PendingOp {
@@ -157,7 +298,184 @@ struct Editor::Impl {
         Node* target = nullptr; // reparent destination
     };
     std::vector<PendingOp> pendingOps;
+
+    // -- Undo/redo (Editor.cpp) ------------------------------------------------------
+    void pushHistory(HistoryEntry&& entry);
+    void beginTransformEdit(Node* node);
+    void beginTransformEdit(Node* node, const TransformState& before);
+    void commitTransformEdit();
+    void undo();
+    void redo();
+    bool canUndo() const { return historyCursor > 0; }
+    bool canRedo() const { return historyCursor < history.size(); }
+    void recreateDeletedNode(HistoryEntry& entry);
+    void reDeleteNode(HistoryEntry& entry);
+
+    // -- Editor camera (Editor.cpp) ----------------------------------------------
+    glm::quat editorCameraRotation() const;
 };
+
+// ---------------------------------------------------------------------------
+// Editor::Impl — undo/redo
+// ---------------------------------------------------------------------------
+
+/// Appends a committed entry at the cursor, discarding the redo tail and
+/// trimming the oldest entries beyond the history cap.
+void Editor::Impl::pushHistory(HistoryEntry&& entry) {
+    history.resize(historyCursor);
+    history.push_back(std::move(entry));
+    if (history.size() > kHistoryLimit) {
+        const size_t excess = history.size() - kHistoryLimit;
+        history.erase(history.begin(), history.begin() + static_cast<long>(excess));
+    }
+    historyCursor = history.size();
+}
+
+/// Opens an in-flight edit snapshot with the node's current transform.
+/// A still-open edit on another node is committed first.
+void Editor::Impl::beginTransformEdit(Node* node) {
+    if (editPending && editPendingNode == node)
+        return;
+    commitTransformEdit();
+    auto* transform = dynamic_cast<TransformNode*>(node);
+    if (transform == nullptr || !isNodeInTree(sceneRoot, transform))
+        return;
+    editPending = true;
+    editPendingNode = transform;
+    editPendingBefore = captureTransform(*transform);
+}
+
+/// Opens an in-flight edit with an explicit before-state (used by the gizmo,
+/// which must capture the pre-drag transform on the first manipulating frame).
+void Editor::Impl::beginTransformEdit(Node* node, const TransformState& before) {
+    if (editPending && editPendingNode == node)
+        return;
+    commitTransformEdit();
+    auto* transform = dynamic_cast<TransformNode*>(node);
+    if (transform == nullptr || !isNodeInTree(sceneRoot, transform))
+        return;
+    editPending = true;
+    editPendingNode = transform;
+    editPendingBefore = before;
+}
+
+/// Closes the in-flight edit: the node's current transform becomes the
+/// entry's after-state. No-op edits (no visible change) are dropped.
+void Editor::Impl::commitTransformEdit() {
+    if (!editPending)
+        return;
+    Node* node = editPendingNode;
+    editPending = false;
+    editPendingNode = nullptr;
+
+    auto* transform = dynamic_cast<TransformNode*>(node);
+    if (transform == nullptr || !isNodeInTree(sceneRoot, transform))
+        return;
+    const TransformState after = captureTransform(*transform);
+    if (sameTransform(editPendingBefore, after))
+        return; // activated but never moved — no history entry
+
+    HistoryEntry entry;
+    entry.kind = HistoryEntry::Kind::Transform;
+    entry.node = transform;
+    entry.before = editPendingBefore;
+    entry.after = after;
+    pushHistory(std::move(entry));
+}
+
+void Editor::Impl::undo() {
+    commitTransformEdit(); // an interrupted drag/widget edit is kept first
+    if (historyCursor == 0)
+        return;
+    HistoryEntry& entry = history[historyCursor - 1];
+    if (entry.kind == HistoryEntry::Kind::Transform) {
+        auto* transform = dynamic_cast<TransformNode*>(entry.node);
+        if (transform != nullptr && isNodeInTree(sceneRoot, transform)) {
+            applyTransformState(*transform, entry.before);
+            selected = transform;
+        }
+    } else {
+        recreateDeletedNode(entry);
+    }
+    --historyCursor;
+}
+
+void Editor::Impl::redo() {
+    commitTransformEdit();
+    if (historyCursor >= history.size())
+        return;
+    HistoryEntry& entry = history[historyCursor];
+    if (entry.kind == HistoryEntry::Kind::Transform) {
+        auto* transform = dynamic_cast<TransformNode*>(entry.node);
+        if (transform != nullptr && isNodeInTree(sceneRoot, transform)) {
+            applyTransformState(*transform, entry.after);
+            selected = transform;
+        }
+    } else {
+        reDeleteNode(entry);
+    }
+    ++historyCursor;
+}
+
+/// Undo of a deletion: rebuilds the node from the serialized subtree via the
+/// node-type registry and re-attaches it to the recorded parent. Note: Node's
+/// public hierarchy API appends children, so a node that was not the last
+/// child comes back at the end of its parent's child list.
+void Editor::Impl::recreateDeletedNode(HistoryEntry& entry) {
+    const SerializeNode* typeNode = entry.serialized.find("type");
+    if (typeNode == nullptr || entry.parent == nullptr ||
+        !isNodeInTree(sceneRoot, entry.parent))
+        return;
+    std::shared_ptr<Node> recreated = NodeTypeRegistry::get().createNode(typeNode->asStringSafe());
+    if (!recreated) {
+        VLK_LOG_WARN("Editor: undo of delete failed: unknown node type '{}'",
+                     typeNode->asStringSafe());
+        return;
+    }
+    Serializer loader(entry.serialized, false);
+    recreated->vlkSerialize(loader);
+    entry.parent->addChild(std::move(recreated));
+    entry.node = entry.parent->children().back().get();
+    selected = entry.node;
+    VLK_LOG_INFO("Editor: undo re-created '{}' under '{}'", entry.node->name(),
+                 entry.parent->name());
+}
+
+/// Redo of a deletion: refreshes the captured subtree (the node may have been
+/// edited between undo and redo) and queues the destruction through the
+/// editor's deferred-delete path (never destroyed mid-frame).
+void Editor::Impl::reDeleteNode(HistoryEntry& entry) {
+    Node* node = entry.node;
+    if (node == nullptr || !isNodeInTree(sceneRoot, node) || node->parent() == nullptr)
+        return;
+    Node* parent = node->parent();
+    entry.parent = parent;
+    entry.childIndex = 0;
+    for (size_t index = 0; index < parent->children().size(); ++index) {
+        if (parent->children()[index].get() == node) {
+            entry.childIndex = index;
+            break;
+        }
+    }
+    SerializeNode tree;
+    tree.makeObject();
+    {
+        Serializer saver(tree, true);
+        node->vlkSerialize(saver);
+    }
+    entry.serialized = std::move(tree);
+    selected = nullptr;
+    pendingOps.push_back({PendingOp::Kind::Delete, node, nullptr});
+}
+
+// -- Editor camera -----------------------------------------------------------------
+
+/// FPS-convention rotation of the fly camera: yaw around world +Y applied
+/// after pitch around the camera's local +X.
+glm::quat Editor::Impl::editorCameraRotation() const {
+    return glm::angleAxis(editorYaw, glm::vec3(0.0f, 1.0f, 0.0f)) *
+           glm::angleAxis(editorPitch, glm::vec3(1.0f, 0.0f, 0.0f));
+}
 
 // ---------------------------------------------------------------------------
 // Editor — lifecycle
@@ -243,9 +561,22 @@ void Editor::shutdown() {
     impl.selected = nullptr;
     impl.sceneRoot = nullptr;
     impl.pendingOps.clear();
+    impl.editPending = false;
+    impl.editPendingNode = nullptr;
+    impl.gizmoDragging = false;
+    impl.editorCamera.reset();
+    impl.history.clear();
+    impl.historyCursor = 0;
 
     if (!impl.initialized)
         return;
+
+    // The preview descriptor set goes back to ImGui's own pool before the
+    // backend tears it down.
+    if (impl.preview.set != VK_NULL_HANDLE) {
+        ImGui_ImplVulkan_RemoveTexture(impl.preview.set);
+        impl.preview = {};
+    }
 
     // The last submitted frames may still reference ImGui's GPU objects
     // (per-frame vertex/index buffers, pipeline, descriptor sets): go through
@@ -270,6 +601,10 @@ void Editor::shutdown() {
 // ---------------------------------------------------------------------------
 
 void Editor::setScene(Node* sceneRoot) {
+    // Any in-flight transform edit is committed before the tree reference
+    // changes (its node may belong to the outgoing scene).
+    impl_->gizmoDragging = false;
+    impl_->commitTransformEdit();
     impl_->sceneRoot = sceneRoot;
     if (impl_->selected && !isNodeInTree(sceneRoot, impl_->selected))
         impl_->selected = nullptr;
@@ -290,6 +625,23 @@ bool Editor::wantsMouse() const {
 bool Editor::playing() const { return impl_->playing; }
 
 void Editor::setPlaying(bool playing) { impl_->playing = playing; }
+
+bool Editor::useEditorCamera() const { return impl_->useEditorCamera; }
+
+void Editor::setUseEditorCamera(bool enabled) {
+    Impl& impl = *impl_;
+    if (enabled == impl.useEditorCamera)
+        return;
+    impl.useEditorCamera = enabled;
+    if (enabled) {
+        // The next viewport frame inherits the active camera's pose.
+        impl.editorCameraInitialized = false;
+    } else if (impl.renderer != nullptr) {
+        // Hand the view straight back to the scene's camera (fresh lookup —
+        // the remembered pointer may be stale across a scene switch).
+        impl.renderer->setCamera(findCamera(impl.sceneRoot));
+    }
+}
 
 void Editor::setQuitCallback(std::function<void()> callback) {
     impl_->quitCallback = std::move(callback);
@@ -313,6 +665,31 @@ void Editor::applyPendingNodeDestruction() {
                     continue;
                 if (impl.selected == op.node)
                     impl.selected = nullptr;
+
+                // Undo history: capture the subtree (serialized), parent and
+                // child position before the destruction cascade runs, so
+                // undo can re-create the node under the same parent.
+                Impl::HistoryEntry entry;
+                entry.kind = Impl::HistoryEntry::Kind::Delete;
+                entry.node = op.node;
+                entry.parent = op.node->parent();
+                if (entry.parent != nullptr) {
+                    for (size_t index = 0; index < entry.parent->children().size(); ++index) {
+                        if (entry.parent->children()[index].get() == op.node) {
+                            entry.childIndex = index;
+                            break;
+                        }
+                    }
+                }
+                SerializeNode tree;
+                tree.makeObject();
+                {
+                    Serializer saver(tree, true);
+                    op.node->vlkSerialize(saver);
+                }
+                entry.serialized = std::move(tree);
+                impl.pushHistory(std::move(entry));
+
                 VLK_LOG_INFO("Editor: deleted node '{}'", op.node->name());
                 op.node->destroyTree();
                 break;
@@ -352,6 +729,14 @@ void Editor::render(CommandBuffer* cmd) {
     if (impl.selected && !isNodeInTree(impl.sceneRoot, impl.selected))
         impl.selected = nullptr;
 
+    // An in-flight transform edit (gizmo drag / inspector widget) that lost
+    // its node or selection is committed before anything else references it.
+    if (impl.editPending && (!isNodeInTree(impl.sceneRoot, impl.editPendingNode) ||
+                             impl.editPendingNode != impl.selected)) {
+        impl.gizmoDragging = false;
+        impl.commitTransformEdit();
+    }
+
     // The renderer bumped its pass-runtime generation: the render pass the
     // ImGui pipeline was built against was recreated (swapchain format
     // change) — rebuild the main pipeline against the current one.
@@ -369,7 +754,23 @@ void Editor::render(CommandBuffer* cmd) {
 
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplGlfw_NewFrame();
+
     ImGui::NewFrame();
+
+    // ImGuizmo per-frame bookkeeping (draw-list setup); Manipulate calls run
+    // inside the Viewport panel below.
+    ImGuizmo::SetImGuiContext(ImGui::GetCurrentContext());
+    ImGuizmo::BeginFrame();
+
+    // Undo/redo shortcuts — skipped while a text field owns the keyboard
+    // (the app window has focus whenever the editor is on screen).
+    if (!ImGui::GetIO().WantTextInput) {
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Z))
+            impl.undo();
+        if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_Y) ||
+            ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiMod_Shift | ImGuiKey_Z))
+            impl.redo();
+    }
 
     drawMainWindow();
     drawHierarchyPanel();
@@ -404,15 +805,21 @@ void Editor::drawMainWindow() {
     ImGui::Begin("Valkron Editor", nullptr, hostFlags);
     ImGui::PopStyleVar(3);
 
+    Node* scene = SceneManager::get().currentScene();
+    const std::filesystem::path scenePath = SceneManager::get().currentScenePath();
+    bool openSaveAs = false;
+
     if (ImGui::BeginMenuBar()) {
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("New Scene"))
                 requestNewScene();
             ImGui::Separator();
-            const std::filesystem::path scenePath = SceneManager::get().currentScenePath();
-            const bool canSave = !scenePath.empty() && SceneManager::get().currentScene();
+            const bool canSave = !scenePath.empty() && scene != nullptr;
             if (ImGui::MenuItem("Save Scene", nullptr, /*selected=*/false, canSave))
                 saveCurrentScene();
+            if (ImGui::MenuItem("Save Scene As...", nullptr, /*selected=*/false,
+                                scene != nullptr))
+                openSaveAs = true;
             ImGui::Separator();
             if (ImGui::MenuItem("Quit", "Alt+F4")) {
                 if (impl.quitCallback)
@@ -420,6 +827,13 @@ void Editor::drawMainWindow() {
                 else
                     VLK_LOG_WARN("Editor: no quit callback wired; ignoring Quit");
             }
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Edit")) {
+            if (ImGui::MenuItem("Undo", "Ctrl+Z", false, impl.canUndo()))
+                impl.undo();
+            if (ImGui::MenuItem("Redo", "Ctrl+Y", false, impl.canRedo()))
+                impl.redo();
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("View")) {
@@ -440,12 +854,45 @@ void Editor::drawMainWindow() {
         ImGui::EndMenuBar();
     }
 
+    // "Save Scene As..." is opened here — in the host window's scope, outside
+    // the menu bar/menu popup scopes (an OpenPopup issued inside the menu or
+    // the menu bar dies with that popup stack and never reaches
+    // BeginPopupModal below).
+    if (openSaveAs) {
+        // Prefill with the current scene's file name (asset-relative default
+        // otherwise); the modal resolves it via Paths::assetPath.
+        const std::string prefill = scenePath.empty() ? std::string("scenes/untitled.scene")
+                                                      : scenePath.filename().string();
+        std::snprintf(impl.saveAsPath, sizeof(impl.saveAsPath), "%s", prefill.c_str());
+        ImGui::OpenPopup("Save Scene As");
+    }
+
     if (ImGui::BeginPopupModal("About Valkron", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("%s v%s", VLK_ENGINE_NAME, VLK_VERSION_STRING);
         ImGui::Separator();
         ImGui::TextDisabled("C++23 engine: Vulkan renderer, Jolt physics, Lua scripting.");
-        ImGui::TextDisabled("Editor shell (milestone B).");
+        ImGui::TextDisabled("Editor (milestone C): viewport preview, gizmos, undo/redo.");
         if (ImGui::Button("Close"))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // Save Scene As: asset-relative path + Save (writes the current scene's
+    // serialized tree; re-points Save Scene on success).
+    if (ImGui::BeginPopupModal("Save Scene As", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextDisabled("Asset-relative path (resolved against the asset directory):");
+        ImGui::SetNextItemWidth(320.0f);
+        const bool activated = ImGui::InputText("##scenePath", impl.saveAsPath,
+                                                sizeof(impl.saveAsPath),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+        if (ImGui::IsWindowAppearing())
+            ImGui::SetKeyboardFocusHere(-1);
+        if (ImGui::Button("Save", ImVec2(120.0f, 0.0f)) || activated) {
+            saveSceneAs(impl.saveAsPath);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(120.0f, 0.0f)))
             ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
     }
@@ -485,11 +932,35 @@ void Editor::buildDefaultDockLayout(uint32_t dockspaceId, float width, float hei
 // Panels — scene I/O
 // ---------------------------------------------------------------------------
 
+/// Serializes `scene` into the scene-file document format the loader accepts
+/// ({ "scene": { type, name, ..., children } }).
+static SerializeNode serializeSceneDocument(Node& scene) {
+    SerializeNode sceneTree;
+    sceneTree.makeObject();
+    {
+        Serializer saver(sceneTree, true);
+        scene.vlkSerialize(saver);
+    }
+    SerializeNode document;
+    document.makeObject();
+    document["scene"] = sceneTree; // same wrapper the scene loader accepts
+    return document;
+}
+
 void Editor::requestNewScene() {
-    const std::filesystem::path scenePath = fs::Paths::assetPath("scenes/sandbox.scene");
+    const std::filesystem::path scenePath = fs::Paths::assetPath("scenes/untitled.scene");
     if (!fs::fileExists(scenePath.string())) {
-        VLK_LOG_WARN("Editor: default scene '{}' not found", scenePath.string());
-        return;
+        // Minimal default scene: a plain TransformNode root named "untitled",
+        // serialized through the same path as Save Scene so the loader's
+        // expectations are guaranteed to match.
+        auto root = std::make_shared<TransformNode>("untitled");
+        const SerializeNode document = serializeSceneDocument(*root);
+        if (!fs::writeFileText(scenePath.string(), JsonSerializer::toJson(document, 2))) {
+            VLK_LOG_ERROR("Editor: failed to create the default scene '{}'",
+                          scenePath.string());
+            return;
+        }
+        VLK_LOG_INFO("Editor: created default scene '{}'", scenePath.string());
     }
     // Deferred: the scene switch applies at the frame boundary (never while
     // nodes/meshes are being recorded into the open command buffer).
@@ -504,20 +975,40 @@ void Editor::saveCurrentScene() {
     if (scene == nullptr || path.empty())
         return;
 
-    SerializeNode sceneTree;
-    sceneTree.makeObject();
-    {
-        Serializer saver(sceneTree, true);
-        scene->vlkSerialize(saver);
-    }
-    SerializeNode document;
-    document.makeObject();
-    document["scene"] = sceneTree; // same wrapper the scene loader accepts
-
-    if (fs::writeFileText(path.string(), JsonSerializer::toJson(document, 2)))
+    if (fs::writeFileText(path.string(),
+                          JsonSerializer::toJson(serializeSceneDocument(*scene), 2)))
         VLK_LOG_INFO("Editor: scene saved to '{}'", path.string());
     else
         VLK_LOG_ERROR("Editor: failed to write scene file '{}'", path.string());
+}
+
+/// Save Scene As: writes the current scene's serialized tree to an
+/// asset-relative path; a successful write re-points "Save Scene" there.
+void Editor::saveSceneAs(std::string_view relativePath) {
+    Node* scene = SceneManager::get().currentScene();
+    if (scene == nullptr)
+        return;
+    std::string trimmed(relativePath);
+    // trim leading/trailing whitespace for the emptiness check
+    trimmed.erase(trimmed.begin(), std::find_if(trimmed.begin(), trimmed.end(),
+                                                [](unsigned char c) { return !std::isspace(c); }));
+    trimmed.erase(std::find_if(trimmed.rbegin(), trimmed.rend(),
+                               [](unsigned char c) { return !std::isspace(c); })
+                      .base(),
+                  trimmed.end());
+    if (trimmed.empty()) {
+        VLK_LOG_WARN("Editor: Save Scene As requires a path");
+        return;
+    }
+
+    const std::filesystem::path path = fs::Paths::assetPath(trimmed);
+    if (fs::writeFileText(path.string(),
+                          JsonSerializer::toJson(serializeSceneDocument(*scene), 2))) {
+        SceneManager::get().setCurrentScenePath(path);
+        VLK_LOG_INFO("Editor: scene saved to '{}'", path.string());
+    } else {
+        VLK_LOG_ERROR("Editor: failed to write scene file '{}'", path.string());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -682,7 +1173,7 @@ void Editor::drawInspectorPanel() {
         }
         if (key == "scripts" || key == "children" || key == "connections")
             continue;
-        if (drawInspectorValue(key.c_str(), value) && ImGui::IsItemDeactivatedAfterEdit())
+        if (drawInspectorValue(key.c_str(), value, node) && ImGui::IsItemDeactivatedAfterEdit())
             impl.commitPhysicsNow = true;
     }
 
@@ -715,6 +1206,13 @@ void Editor::drawInspectorPanel() {
             impl.physicsEditPending = true;
     }
 
+    // A transform widget's drag just ended: the round-trip above has already
+    // written the committed values onto the node, so closing the pending undo
+    // snapshot now captures the final state exactly once per interaction.
+    if (impl.inspectorDeactivated)
+        impl.commitTransformEdit();
+    impl.inspectorDeactivated = false;
+
     // Physics bodies only pick up re-created state (created in onStart with
     // the serialized description): commit edited body fields by restarting
     // the node once the drag/interaction ends.
@@ -727,8 +1225,10 @@ void Editor::drawInspectorPanel() {
 }
 
 /// Recursive widget builder for one SerializeNode value. Returns true when
-/// the value was edited this frame.
-bool Editor::drawInspectorValue(const char* label, SerializeNode& value) {
+/// the value was edited this frame. Transform triples (position/rotation/
+/// scale) open an undo snapshot on activation so each widget drag produces
+/// exactly one history entry.
+bool Editor::drawInspectorValue(const char* label, SerializeNode& value, Node* node) {
     Impl& impl = *impl_;
     switch (value.type()) {
         case SerializeNode::Type::Bool: {
@@ -774,14 +1274,23 @@ bool Editor::drawInspectorValue(const char* label, SerializeNode& value) {
                 float v[3] = {static_cast<float>(value.asArray()[0].asFloat()),
                               static_cast<float>(value.asArray()[1].asFloat()),
                               static_cast<float>(value.asArray()[2].asFloat())};
-                if (ImGui::DragFloat3(label, v, 0.1f)) {
+                const bool changed = ImGui::DragFloat3(label, v, 0.1f);
+                if (changed) {
                     value.asArray()[0] = static_cast<double>(v[0]);
                     value.asArray()[1] = static_cast<double>(v[1]);
                     value.asArray()[2] = static_cast<double>(v[2]);
                     impl.editedThisFrame = true;
-                    return true;
                 }
-                return false;
+                // Undo bookkeeping: snapshot the untouched transform when the
+                // widget grabs the mouse, close it when the drag ends (the
+                // panel closes after this frame's round-trip).
+                if (isTransformKey(label)) {
+                    if (ImGui::IsItemActivated())
+                        impl.beginTransformEdit(node);
+                    if (ImGui::IsItemDeactivatedAfterEdit())
+                        impl.inspectorDeactivated = true;
+                }
+                return changed;
             }
 
             // Generic list: one entry widget per element (fixed size —
@@ -794,7 +1303,7 @@ bool Editor::drawInspectorValue(const char* label, SerializeNode& value) {
                     SerializeNode& element = value.asArray()[static_cast<size_t>(index)];
                     ImGui::PushID(index);
                     const std::string elementLabel = std::format("[{}]", index);
-                    drawInspectorValue(elementLabel.c_str(), element);
+                    drawInspectorValue(elementLabel.c_str(), element, node);
                     ImGui::PopID();
                 }
                 ImGui::TreePop();
@@ -805,7 +1314,7 @@ bool Editor::drawInspectorValue(const char* label, SerializeNode& value) {
             const bool opened = ImGui::TreeNode(label, "%s", label);
             if (opened) {
                 for (auto& [childKey, childValue] : value.asObject())
-                    drawInspectorValue(childKey.c_str(), childValue);
+                    drawInspectorValue(childKey.c_str(), childValue, node);
                 ImGui::TreePop();
             }
             return false;
@@ -836,29 +1345,329 @@ void Editor::restartRigidBody(Node* node) {
 }
 
 // ---------------------------------------------------------------------------
-// Panels — viewport + stats
+// Panels — viewport (milestone C: preview, editor camera, gizmos)
 // ---------------------------------------------------------------------------
+
+/// Wraps the scene target's color view into an ImGui texture descriptor set
+/// (cached per view + pass-runtime generation). The Vulkan side of this lives
+/// here because the renderer must not include imgui headers; the renderer
+/// only hands out the raw view/sampler via getOffscreenView(). Returns false
+/// while the active pipeline has no such target (e.g. the default
+/// single-pass pipeline renders straight into the swapchain).
+bool Editor::refreshViewportPreview(float outRect[4]) {
+    Impl& impl = *impl_;
+    outRect[0] = outRect[1] = outRect[2] = outRect[3] = 0.0f;
+
+    Renderer::OffscreenViewInfo info;
+    const bool hasTarget =
+        impl.renderer->getOffscreenView(kSceneColorTarget, info) && info.imageView != nullptr;
+    if (!hasTarget) {
+        // The target vanished (pipeline change): drop the cached texture.
+        if (impl.preview.set != VK_NULL_HANDLE) {
+            ImGui_ImplVulkan_RemoveTexture(impl.preview.set);
+            impl.preview = {};
+        }
+        return false;
+    }
+
+    // Re-wrap when the view identity changed (target recreation — the old
+    // VkImageView is gone; a descriptor set pointing at it must be freed).
+    if (impl.preview.set == VK_NULL_HANDLE || impl.preview.imageView != info.imageView ||
+        impl.preview.generation != info.generation) {
+        if (impl.preview.set != VK_NULL_HANDLE)
+            ImGui_ImplVulkan_RemoveTexture(impl.preview.set);
+        impl.preview.set = ImGui_ImplVulkan_AddTexture(static_cast<VkImageView>(info.imageView),
+                                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        impl.preview.imageView = info.imageView;
+        impl.preview.generation = info.generation;
+        impl.preview.width = info.width;
+        impl.preview.height = info.height;
+        VLK_LOG_INFO("Editor: viewport preview bound to '{}' ({}x{}, generation {})",
+                     kSceneColorTarget, info.width, info.height, info.generation);
+    }
+
+    // Letterbox the image inside the remaining content area at the target's
+    // aspect ratio (the preview shows the scene pass's output 1:1).
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float targetWidth = static_cast<float>(impl.preview.width);
+    const float targetHeight = static_cast<float>(impl.preview.height);
+    ImVec2 size = avail;
+    if (targetWidth > 0.0f && targetHeight > 0.0f && avail.x > 0.0f && avail.y > 0.0f) {
+        const float aspect = targetWidth / targetHeight;
+        if (avail.x / avail.y > aspect)
+            size.x = avail.y * aspect;
+        else
+            size.y = avail.x / aspect;
+    }
+    if (size.x < 1.0f || size.y < 1.0f)
+        return false;
+
+    const float offsetX = std::max(0.0f, (avail.x - size.x) * 0.5f);
+    const float offsetY = std::max(0.0f, (avail.y - size.y) * 0.5f);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offsetX);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + offsetY);
+    ImGui::Image(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(impl.preview.set)), size);
+
+    const ImVec2 min = ImGui::GetItemRectMin();
+    impl.imageMin = min;
+    impl.imageSize = size;
+    impl.imageHovered = ImGui::IsItemHovered();
+    outRect[0] = min.x;
+    outRect[1] = min.y;
+    outRect[2] = size.x;
+    outRect[3] = size.y;
+    return true;
+}
+
+/// Per-frame editor camera update + binding. Runs only while "Fly camera" is
+/// on: the standalone camera node drives the renderer's view for the NEXT
+/// frame (the camera UBO is uploaded in beginFrame, before this editor render
+/// — the override sticks because it happens after the app's own onRender
+/// setCamera of the same frame).
+void Editor::updateEditorCamera() {
+    Impl& impl = *impl_;
+
+    if (impl.editorCamera == nullptr)
+        impl.editorCamera = std::make_unique<CameraNode>("editor-camera");
+
+    // First activation: inherit the currently bound camera's pose so the
+    // preview continues from the view the user was looking at.
+    if (!impl.editorCameraInitialized) {
+        impl.editorCameraInitialized = true;
+        if (const CameraNode* active = impl.renderer->activeCamera();
+            active != nullptr && active != impl.editorCamera.get()) {
+            TransformState pose;
+            if (decomposeTransform(active->worldMatrix(), pose)) {
+                impl.editorCamera->setPosition(pose.position);
+                const glm::vec3 forward = pose.rotation * glm::vec3(0.0f, 0.0f, -1.0f);
+                impl.editorPitch =
+                    std::asin(std::clamp(forward.y, -1.0f, 1.0f));
+                impl.editorYaw = std::atan2(-forward.x, -forward.z);
+            }
+        }
+    }
+    impl.editorCamera->setRotation(impl.editorCameraRotation());
+
+    // Controls are live while the cursor is over the preview image.
+    if (impl.imageHovered) {
+        const ImGuiIO& io = ImGui::GetIO();
+        const glm::quat rotation = impl.editorCameraRotation();
+        const glm::vec3 forward = rotation * glm::vec3(0.0f, 0.0f, -1.0f);
+        const glm::vec3 right = rotation * glm::vec3(1.0f, 0.0f, 0.0f);
+
+        // Right mouse: look (yaw/pitch from the raw mouse delta).
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+            constexpr float lookSpeed = 0.0025f;
+            impl.editorYaw -= static_cast<float>(io.MouseDelta.x) * lookSpeed;
+            impl.editorPitch -= static_cast<float>(io.MouseDelta.y) * lookSpeed;
+            impl.editorPitch = std::clamp(impl.editorPitch, -1.553f, 1.553f);
+            impl.editorCamera->setRotation(impl.editorCameraRotation());
+
+            // WASD+QE fly (forward/back, strafe, up/down in world space).
+            const float speed =
+                impl.flySpeed * (ImGui::IsKeyDown(ImGuiKey_LeftShift) ? 2.0f : 1.0f);
+            glm::vec3 move(0.0f);
+            if (ImGui::IsKeyDown(ImGuiKey_W))
+                move += forward;
+            if (ImGui::IsKeyDown(ImGuiKey_S))
+                move -= forward;
+            if (ImGui::IsKeyDown(ImGuiKey_D))
+                move += right;
+            if (ImGui::IsKeyDown(ImGuiKey_A))
+                move -= right;
+            if (ImGui::IsKeyDown(ImGuiKey_E))
+                move += glm::vec3(0.0f, 1.0f, 0.0f);
+            if (ImGui::IsKeyDown(ImGuiKey_Q))
+                move -= glm::vec3(0.0f, 1.0f, 0.0f);
+            impl.editorCamera->setPosition(impl.editorCamera->local.position +
+                                           move * speed * io.DeltaTime);
+        }
+
+        // Wheel: dolly along the view direction.
+        if (io.MouseWheel != 0.0f) {
+            const float dolly = static_cast<float>(io.MouseWheel) * impl.flySpeed * 0.25f;
+            impl.editorCamera->setPosition(impl.editorCamera->local.position +
+                                           forward * dolly);
+        }
+    }
+
+    impl.renderer->setCamera(impl.editorCamera.get());
+}
+
+/// Converts an ImGuizmo-manipulated world matrix back into the node's local
+/// space: newLocal = inverse(parentWorld) * manipulatedWorld, decomposed into
+/// position/rotation/scale. The setters invalidate the subtree's cached
+/// world matrices, so the next frame's draws + inspector reflect the change.
+void Editor::applyManipulatedWorld(TransformNode& node, const glm::mat4& manipulatedWorld) {
+    glm::mat4 parentWorld(1.0f);
+    if (const Node* parent = node.parent();
+        parent != nullptr)
+        if (const auto* transformParent = dynamic_cast<const TransformNode*>(parent))
+            parentWorld = transformParent->worldMatrix();
+
+    TransformState local;
+    if (!decomposeTransform(glm::inverse(parentWorld) * manipulatedWorld, local))
+        return; // degenerate (zero) scale — leave the node untouched
+
+    node.setPosition(local.position);
+    node.setRotation(local.rotation);
+    node.setScale(local.scale);
+}
+
+/// The ImGuizmo edit surface: translate/rotate/scale on the selected
+/// TransformNode, using the active camera's matrices (editor camera while
+/// "Fly camera" is on, otherwise the application's camera). The manipulation
+/// runs on the node's WORLD matrix; applyManipulatedWorld() converts the
+/// result back into local space. One undo snapshot is captured per drag.
+void Editor::drawViewportGizmo() {
+    Impl& impl = *impl_;
+
+    auto* node = dynamic_cast<TransformNode*>(impl.selected);
+    const bool nodeValid = node != nullptr && isNodeInTree(impl.sceneRoot, node);
+    const CameraNode* camera = impl.useEditorCamera
+        ? (impl.editorCamera ? impl.editorCamera.get() : nullptr)
+        : impl.renderer->activeCamera();
+    const bool canDraw = nodeValid && camera != nullptr && impl.preview.set != VK_NULL_HANDLE &&
+                         impl.imageSize.x > 0.0f && impl.imageSize.y > 0.0f;
+
+    // A drag whose node/selection was lost mid-gesture (deleted, deselected,
+    // preview gone) commits immediately; the normal drag end is detected
+    // after Manipulate below.
+    if (impl.gizmoDragging && (!canDraw || impl.editPendingNode != node)) {
+        impl.gizmoDragging = false;
+        impl.commitTransformEdit();
+    }
+    if (!canDraw)
+        return;
+
+    // Manipulate only while the preview is hovered — or while a drag may
+    // still be live (ImGuizmo continues applying while the button is held,
+    // even outside the rect, so the release is seen wherever it happens).
+    // Note: ImGuizmo::IsUsing() is ID-scope-sensitive here, so the live-drag
+    // check uses the editor's own bookkeeping flag instead.
+    if (!impl.imageHovered && !impl.gizmoDragging)
+        return;
+
+    const float aspect = impl.preview.height > 0
+        ? static_cast<float>(impl.preview.width) / static_cast<float>(impl.preview.height)
+        : impl.imageSize.x / impl.imageSize.y;
+    const glm::mat4 view = camera->view();
+    const glm::mat4 projection = camera->projection(aspect);
+
+    ImGuizmo::SetOrthographic(false);
+    ImGuizmo::SetDrawlist(); // current window = the Viewport panel
+    ImGuizmo::SetRect(impl.imageMin.x, impl.imageMin.y, impl.imageSize.x, impl.imageSize.y);
+    ImGuizmo::PushID(node);
+
+    // The pre-drag transform must be read BEFORE the first manipulating
+    // frame: Manipulate writes its first delta on drag start, so the
+    // current local state at that point is exactly the untouched value.
+    const TransformState beforeManipulate = captureTransform(*node);
+    float snapTranslate[3] = {0.25f, 0.25f, 0.25f};
+    float snapRotate[1] = {15.0f};
+    float snapScale[3] = {0.25f, 0.25f, 0.25f};
+    const float* snap = nullptr;
+    switch (impl.gizmoOperation) {
+        case ImGuizmo::TRANSLATE: snap = snapTranslate; break;
+        case ImGuizmo::ROTATE:    snap = snapRotate; break;
+        case ImGuizmo::SCALE:     snap = snapScale; break;
+        default: break;
+    }
+
+    glm::mat4 world = node->worldMatrix();
+    const bool manipulated =
+        ImGuizmo::Manipulate(glm::value_ptr(view), glm::value_ptr(projection),
+                             impl.gizmoOperation, ImGuizmo::WORLD, glm::value_ptr(world),
+                             /*deltaMatrix=*/nullptr, impl.gizmoSnap ? snap : nullptr);
+    // IsUsing() inside the PushID scope is authoritative for "the drag ended"
+    // (the release frame still applies a final delta, so the commit follows
+    // on the first frame with neither a manipulation nor a live gizmo).
+    const bool usingNow = ImGuizmo::IsUsing();
+    ImGuizmo::PopID();
+
+    if (manipulated) {
+        if (!impl.gizmoDragging)
+            impl.beginTransformEdit(node, beforeManipulate);
+        applyManipulatedWorld(*node, world);
+        impl.gizmoDragging = true;
+    }
+    if (impl.gizmoDragging && !manipulated && !usingNow) {
+        impl.gizmoDragging = false;
+        impl.commitTransformEdit();
+    }
+}
 
 void Editor::drawViewportPanel() {
     Impl& impl = *impl_;
-    ImGui::Begin("Viewport");
 
-    ImGui::TextDisabled("The scene renders to the window (no camera preview in this build).");
-    if (Node* node = impl.selected) {
-        ImGui::Separator();
-        ImGui::Text("Selected: %s (%s)", node->name().c_str(), node->vlkTypeName());
+    // Flush image: no window padding so the preview fills the panel.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::Begin("Viewport");
+    ImGui::PopStyleVar();
+    ImGui::Indent(6.0f);
+
+    // -- Toolbar: gizmo operations + snap + fly camera -------------------------
+    struct OpEntry {
+        ImGuizmo::OPERATION operation;
+        const char* label;
+    };
+    constexpr OpEntry gizmoOps[] = {
+        {ImGuizmo::TRANSLATE, "Translate"},
+        {ImGuizmo::ROTATE, "Rotate"},
+        {ImGuizmo::SCALE, "Scale"},
+    };
+    for (const OpEntry& op : gizmoOps) {
+        if (ImGui::RadioButton(op.label, impl.gizmoOperation == op.operation))
+            impl.gizmoOperation = op.operation;
+        ImGui::SameLine();
+    }
+    ImGui::Checkbox("Snap", &impl.gizmoSnap);
+    ImGui::SameLine();
+
+    bool fly = impl.useEditorCamera;
+    if (ImGui::Checkbox("Fly camera", &fly))
+        setUseEditorCamera(fly);
+    ImGui::SameLine();
+    if (impl.useEditorCamera)
+        ImGui::TextDisabled("RMB look · WASD+QE move · Wheel dolly · Shift = x2");
+    else
+        ImGui::TextDisabled("Enable the fly camera for look/move controls; gizmos work either way.");
+
+    ImGui::Unindent(6.0f);
+    ImGui::Separator();
+
+    // -- Camera preview ---------------------------------------------------------
+    float imageRect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (!refreshViewportPreview(imageRect)) {
+        impl.imageHovered = false;
+        ImGui::TextDisabled("No camera preview: the active pipeline has no "
+                            "offscreen target (apply a pipeline with a scene pass "
+                            "rendering into an offscreen target).");
     }
 
-    if (CameraNode* camera = findCamera(impl.sceneRoot)) {
+    // -- Editor camera -----------------------------------------------------------
+    if (impl.useEditorCamera)
+        updateEditorCamera();
+    else if (impl.renderer->activeCamera() == impl.editorCamera.get() &&
+             impl.editorCamera != nullptr)
+        impl.renderer->setCamera(findCamera(impl.sceneRoot)); // stale binding cleanup
+
+    // -- Gizmo over the preview ----------------------------------------------------
+    drawViewportGizmo();
+
+    // Selection summary (unchanged from the shell).
+    if (Node* node = impl.selected) {
         ImGui::Separator();
-        ImGui::Text("Camera '%s'", camera->name().c_str());
-        ImGui::Text("FOV %.0f   near %.2f   far %.0f", camera->fovDegrees, camera->nearPlane,
-                    camera->farPlane);
-        const glm::vec3 position = camera->worldPosition();
-        ImGui::Text("Position: %.2f, %.2f, %.2f", position.x, position.y, position.z);
+        ImGui::Indent(6.0f);
+        ImGui::Text("Selected: %s (%s)", node->name().c_str(), node->vlkTypeName());
+        ImGui::Unindent(6.0f);
     }
     ImGui::End();
 }
+
+// ---------------------------------------------------------------------------
+// Panels — stats
+// ---------------------------------------------------------------------------
 
 void Editor::drawStatsPanel() {
     Impl& impl = *impl_;
