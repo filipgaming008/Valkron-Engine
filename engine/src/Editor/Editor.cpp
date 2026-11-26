@@ -5,6 +5,7 @@
 #include "vlk/Core/Log.hpp"
 #include "vlk/Editor/AssetBrowser.hpp"
 #include "vlk/Editor/PlaySnapshot.hpp"
+#include "vlk/Editor/Project.hpp"
 #include "vlk/Editor/ViewportPicking.hpp"
 #include "vlk/Node/Node.hpp"
 #include "vlk/Node/NodeTypeRegistry.hpp"
@@ -182,6 +183,19 @@ std::string unescapeNewlines(std::string_view text) {
         }
     }
     return out;
+}
+
+/// Whitespace-trimmed copy (Save Scene As / Save Project As share the
+/// emptiness rule; the modal prefills make it a formality).
+std::string trimmedCopy(std::string_view text) {
+    std::string trimmed(text);
+    trimmed.erase(trimmed.begin(), std::find_if(trimmed.begin(), trimmed.end(),
+                                                [](unsigned char c) { return !std::isspace(c); }));
+    trimmed.erase(std::find_if(trimmed.rbegin(), trimmed.rend(),
+                               [](unsigned char c) { return !std::isspace(c); })
+                      .base(),
+                  trimmed.end());
+    return trimmed;
 }
 
 // -- Viewport picking (ED-1) ----------------------------------------------------
@@ -497,9 +511,6 @@ struct Editor::Impl {
     /// The modal or the verification hook resolves it via resolveClosePrompt.
     int64_t closePromptTabId = -1;
     std::string closePromptTitle; // captured when the prompt opens
-    /// The tab bar's selected index last frame (click detection: only a
-    /// CHANGE of selection queues a switch — see drawSceneTabBar).
-    int lastUiSelectedTab = -1;
 
     // -- Tab debug hook (ED-3 verification; inert without the env var) -----------
     struct TabDebugStep {
@@ -554,6 +565,116 @@ struct Editor::Impl {
     std::vector<ScriptOp> pendingScriptOps;
     /// The shared unsaved-changes prompt's tab kind (scene or script).
     bool closePromptIsScript = false;
+    /// The shared unsaved-changes prompt's SCOPE (ED-3/ED-4 modal reused by
+    /// ED-5): Tab = one tab's close (per-tab answer), AllTabs = a project
+    /// switch (the answer applies to EVERY open tab), Quit = app close.
+    enum class ClosePromptMode { Tab, AllTabs, Quit };
+    ClosePromptMode closePromptMode = ClosePromptMode::Tab;
+
+    // -- Project (ED-5) ------------------------------------------------------------
+    /// Live project session: name + recents (the OPEN SCENES live in the
+    /// SceneManager's tabs — single source of truth). savedProject is the
+    /// last saved/loaded shape, the baseline projectShapeDirty() compares
+    /// captureProjectData() against. projectActive marks that a project
+    /// exists this session (created/opened) — a plain session (no project
+    /// file) is never project-dirty.
+    ProjectData project;
+    std::filesystem::path projectPath; // current .vproj (empty = never saved)
+    bool projectActive = false;
+    ProjectData savedProject;
+    /// Quit armed behind the unsaved-changes prompt (File > Quit).
+    bool pendingQuit = false;
+    /// A project switch (New/Open) pending behind the tab closes; applied by
+    /// applyPendingProjectOp at the frame boundary once every tab is gone.
+    struct PendingProjectOp {
+        enum class Kind { None, New, Open };
+        Kind kind = Kind::None;
+        std::filesystem::path path; // Open: the .vproj to read
+    };
+    PendingProjectOp pendingProject;
+    char saveProjectAsPath[256] = "";
+
+    /// Live session shape for Save Project + the dirty comparison: scene
+    /// tabs in tab order as asset-relative (or absolute) path strings, the
+    /// active tab's index among the PERSISTED tabs (untitled in-memory tabs
+    /// are not saved — a project stores file-backed scenes only; an untitled
+    /// ACTIVE tab falls back to index 0), and the name. Recents ride along
+    /// from `project` (not part of the dirty comparison).
+    ProjectData captureProjectData() const {
+        ProjectData data = project;
+        data.openScenes.clear();
+        SceneManager& scenes = SceneManager::get();
+        const int active = scenes.activeIndex();
+        int persistedActive = 0;
+        for (int index = 0; index < scenes.tabCount(); ++index) {
+            const SceneTab* tab = scenes.tab(index);
+            if (!tab || tab->path.empty())
+                continue; // untitled in-memory scene: nothing to reference
+            data.openScenes.push_back(Project::pathKey(tab->path));
+            if (index == active)
+                persistedActive = static_cast<int>(data.openScenes.size()) - 1;
+        }
+        data.activeScene = persistedActive;
+        return data;
+    }
+
+    /// Project dirtiness (quit prompt + title asterisk): an ACTIVE project
+    /// whose session shape differs from the last saved/loaded state.
+    bool projectShapeDirty() const {
+        if (!projectActive)
+            return false;
+        const ProjectData current = captureProjectData();
+        return current.name != savedProject.name ||
+               current.openScenes != savedProject.openScenes ||
+               current.activeScene != savedProject.activeScene;
+    }
+
+    bool anySceneTabDirty() const {
+        SceneManager& scenes = SceneManager::get();
+        for (int index = 0; index < scenes.tabCount(); ++index) {
+            if (const SceneTab* tab = scenes.tab(index); tab && tab->dirty)
+                return true;
+        }
+        return false;
+    }
+
+    bool anyScriptTabDirty() const {
+        for (const ScriptTab& tab : scriptTabs) {
+            if (tab.dirty)
+                return true;
+        }
+        return false;
+    }
+
+    /// The first dirty tab's display name (the unsaved prompt's subject).
+    std::string firstUnsavedTitle() const {
+        SceneManager& scenes = SceneManager::get();
+        for (int index = 0; index < scenes.tabCount(); ++index) {
+            if (const SceneTab* tab = scenes.tab(index); tab && tab->dirty)
+                return tab->title();
+        }
+        for (const ScriptTab& tab : scriptTabs) {
+            if (tab.dirty)
+                return tab.path.filename().string();
+        }
+        return {};
+    }
+
+    // -- Project debug hook (ED-5 verification; inert without the env var) --------
+    struct ProjectDebugStep {
+        enum class Kind {
+            Wait, NewProj, Save, SaveTo, Open, AddScene, Activate, Scenes, Answer, Quit
+        };
+        Kind kind = Kind::Wait;
+        uint64_t frames = 0; // Wait: frames to hold
+        int64_t index = 0;   // Activate: tab index; Answer: choice
+        std::string text;    // SaveTo/Open: project path; AddScene: scene rel path
+    };
+    uint64_t projectDebugFrame = 0;
+    bool projectDebugParsed = false;
+    size_t projectDebugCursor = 0;
+    uint64_t projectDebugDueFrame = 0; // first editor frame the next step may run on
+    std::vector<ProjectDebugStep> projectDebugSteps;
 
     ScriptTab* activeScriptTab() {
         if (activeScriptId < 0)
@@ -978,7 +1099,6 @@ void Editor::shutdown() {
     impl.pendingTabOps.clear();
     impl.closePromptTabId = -1;
     impl.closePromptTitle.clear();
-    impl.lastUiSelectedTab = -1;
     impl.playDebugSteps.clear();
     impl.playDebugCursor = 0;
     impl.tabDebugSteps.clear();
@@ -990,6 +1110,13 @@ void Editor::shutdown() {
     impl.lastFocusedScriptId = -1;
     impl.pendingScriptOps.clear();
     impl.closePromptIsScript = false;
+    // ED-5: project session state is strings only (no GPU/scene pointers);
+    // the pending switch/quit + hook state are dropped with everything else.
+    impl.pendingProject = {};
+    impl.pendingQuit = false;
+    impl.closePromptMode = Impl::ClosePromptMode::Tab;
+    impl.projectDebugSteps.clear();
+    impl.projectDebugCursor = 0;
     impl.pendingTexturePreviewPath.clear();
     impl.pendingMeshInfoPath.clear();
     impl.browserDebugSteps.clear();
@@ -1048,6 +1175,14 @@ void Editor::setScene(Node* sceneRoot) {
 Node* Editor::selectedNode() const { return impl_->selected; }
 
 void Editor::selectNode(Node* node) { impl_->selected = node; }
+
+// -- Project session (ED-5) ----------------------------------------------------
+
+const ProjectData& Editor::projectData() const { return impl_->project; }
+
+const std::filesystem::path& Editor::projectPath() const { return impl_->projectPath; }
+
+bool Editor::isProjectDirty() const { return impl_->projectShapeDirty(); }
 
 bool Editor::wantsKeyboard() const {
     return impl_->initialized && ImGui::GetIO().WantCaptureKeyboard;
@@ -1160,10 +1295,11 @@ void Editor::requestCloseTab(int index) {
     // Cancel). Headless (no editor UI) there is no prompt — close directly.
     if (tab->dirty && impl.initialized) {
         impl.closePromptTabId = static_cast<int64_t>(tab->id);
+        impl.closePromptMode = Impl::ClosePromptMode::Tab;
         impl.closePromptTitle = tab->title();
         // Host-window scope: the modal is begun in drawMainWindow (the same
         // pattern as "Save Scene As").
-        ImGui::OpenPopup("Unsaved Scene");
+        ImGui::OpenPopup("Unsaved Changes");
         VLK_LOG_INFO("Editor: close requested for unsaved scene tab {} ('{}') — "
                      "prompting",
                      index, impl.closePromptTitle);
@@ -1251,6 +1387,10 @@ void Editor::applyPendingNodeDestruction() {
     // applied at the same boundary — the top tab bar is mid-iteration when
     // the close is requested.
     applyPendingScriptOps();
+    // A pending project switch (ED-5) performs its New/Open here, after the
+    // closes above drained every tab — same boundary, same GPU-lifetime
+    // rules as the tab ops (the switch attaches a fresh tree).
+    applyPendingProjectOp();
     if (impl.pendingOps.empty()) {
         rebindDanglingCamera();
         return;
@@ -1531,9 +1671,16 @@ void Editor::drawMainWindow() {
         impl.lastFocusedScriptId = impl.activeScriptId;
     }
 
+    // ED-5 verification hook (inert without VLK_EDITOR_PROJECT_DEBUG):
+    // scripted project new/open/save + scene adds/activations + session
+    // logging. Same scope rules as the tab hook (the unsaved-changes popup
+    // it may resolve is begun below, in this window's scope).
+    updateProjectDebugHook();
+
     Node* scene = SceneManager::get().currentScene();
     const std::filesystem::path scenePath = SceneManager::get().currentScenePath();
     bool openSaveAs = false;
+    bool openSaveProjectAs = false;
 
     if (ImGui::BeginMenuBar()) {
         if (ImGui::BeginMenu("File")) {
@@ -1547,12 +1694,40 @@ void Editor::drawMainWindow() {
                                 scene != nullptr))
                 openSaveAs = true;
             ImGui::Separator();
-            if (ImGui::MenuItem("Quit", "Alt+F4")) {
-                if (impl.quitCallback)
-                    impl.quitCallback();
-                else
-                    VLK_LOG_WARN("Editor: no quit callback wired; ignoring Quit");
+            // -- Project (ED-5) --------------------------------------------------
+            if (ImGui::MenuItem("New Project"))
+                requestNewProject();
+            if (ImGui::MenuItem("Open Project...")) {
+                // No native file dialog in this milestone: the Assets panel IS
+                // the picker — raise it pre-filtered on ".vproj" (a double-
+                // click opens; the .vproj row action maps to OpenProject).
+                impl.showBrowser = true;
+                ensureBrowserRoot();
+                impl.browser.setFilter(".vproj");
+                std::snprintf(impl.browserFilter, sizeof(impl.browserFilter), "%s",
+                              impl.browser.filter().c_str());
+                VLK_LOG_INFO("Editor: pick a .vproj in the Assets panel to open it");
             }
+            if (ImGui::BeginMenu("Open Recent Project")) {
+                if (impl.project.recentProjects.empty()) {
+                    ImGui::MenuItem("(none)", nullptr, /*selected=*/false,
+                                    /*enabled=*/false);
+                } else {
+                    for (const std::string& entry : impl.project.recentProjects) {
+                        if (ImGui::MenuItem(entry.c_str()))
+                            requestOpenProject(Project::resolveKey(entry));
+                    }
+                }
+                ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem("Save Project", nullptr, /*selected=*/false,
+                                /*enabled=*/impl.projectActive))
+                saveProject();
+            if (ImGui::MenuItem("Save Project As..."))
+                openSaveProjectAs = true;
+            ImGui::Separator();
+            if (ImGui::MenuItem("Quit", "Alt+F4"))
+                requestQuit();
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Edit")) {
@@ -1574,6 +1749,9 @@ void Editor::drawMainWindow() {
                 ImGui::OpenPopup("About Valkron");
             ImGui::EndMenu();
         }
+        // ED-5: the project title, right-aligned in the menu bar row (the
+        // host window is chromeless — this row IS the editor's title bar).
+        drawProjectTitle();
         ImGui::EndMenuBar();
     }
 
@@ -1625,8 +1803,38 @@ void Editor::drawMainWindow() {
         ImGui::EndPopup();
     }
 
-    // Unsaved-changes prompt (ED-3 scenes, ED-4 scripts): a dirty tab's
-    // close request lands here.
+    // Save Project As (ED-5): opened here — host-window scope, outside the
+    // menu popup stack (same reason as "Save Scene As" above).
+    if (openSaveProjectAs) {
+        const std::string prefill = impl.projectPath.empty()
+            ? std::string("project.vproj")
+            : impl.projectPath.filename().string();
+        std::snprintf(impl.saveProjectAsPath, sizeof(impl.saveProjectAsPath), "%s",
+                      prefill.c_str());
+        ImGui::OpenPopup("Save Project As");
+    }
+    if (ImGui::BeginPopupModal("Save Project As", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextDisabled("Asset-relative path (resolved against the asset directory):");
+        ImGui::SetNextItemWidth(320.0f);
+        const bool activated = ImGui::InputText("##projectPath", impl.saveProjectAsPath,
+                                                sizeof(impl.saveProjectAsPath),
+                                                ImGuiInputTextFlags_EnterReturnsTrue);
+        if (ImGui::IsWindowAppearing())
+            ImGui::SetKeyboardFocusHere(-1);
+        if (ImGui::Button("Save", ImVec2(120.0f, 0.0f)) || activated) {
+            saveProjectAs(impl.saveProjectAsPath);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(120.0f, 0.0f)))
+            ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
+
+    // Unsaved-changes prompt (ED-3 scenes, ED-4 scripts, ED-5 project
+    // switches + quit): a dirty tab's close request, a project switch over
+    // unsaved work, or a quit land here.
     drawClosePromptModal();
 
     // ED-4 popups (opened in the host window's scope — see pendingTexture-
@@ -1695,9 +1903,14 @@ void Editor::drawSceneTabBar() {
     if (sceneCount == 0 && impl.scriptTabs.empty())
         return;
 
-    /// COMBINED selection index: [0, sceneCount) = scene tab, sceneCount + i
-    /// = script tab i, -1 = nothing.
-    int uiSelected = -1;
+    /// COMBINED index of the tab the user CLICKED this frame: [0, sceneCount)
+    /// = scene tab, sceneCount + i = script tab i, -1 = none. ImGui's own
+    /// reported selection is NOT used for activation: it lags the engine
+    /// (SetSelected catch-up, bar rebuilds after a project switch) — treating
+    /// a selection change as a click queued a switch EVERY FRAME and made the
+    /// two selections chase each other forever. IsItemClicked is a real
+    /// pointer press on the tab and never fires during catch-up.
+    int uiClicked = -1;
     if (ImGui::BeginTabBar("SceneTabs", ImGuiTabBarFlags_None)) {
         const bool scriptSelected = impl.activeScriptId >= 0;
         for (int index = 0; index < sceneCount; ++index) {
@@ -1711,11 +1924,10 @@ void Editor::drawSceneTabBar() {
             ImGuiTabItemFlags flags = ImGuiTabItemFlags_None;
             if (tab->dirty)
                 flags |= ImGuiTabItemFlags_UnsavedDocument;
-            // Follow out-of-band activations (tests / verification hook /
-            // future code paths): ImGui's selection would otherwise stick
-            // to the last clicked tab and immediately switch back. Not
-            // forced while a script tab is selected (it would fight the
-            // script selection every frame).
+            // Follow out-of-band activations (project restore / tests /
+            // verification hooks): the engine's active tab is forced into
+            // the bar's selection. Not forced while a script tab is selected
+            // (it would fight the script selection every frame).
             if (index == scenes.activeIndex() && !scriptSelected)
                 flags |= ImGuiTabItemFlags_SetSelected;
             // The X button / middle-click flip *p_open to false for one
@@ -1726,7 +1938,8 @@ void Editor::drawSceneTabBar() {
             const bool selected =
                 ImGui::BeginTabItem(label.c_str(), &open, flags);
             if (selected) {
-                uiSelected = index;
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+                    uiClicked = index;
                 ImGui::EndTabItem();
             }
             if (!open)
@@ -1745,7 +1958,8 @@ void Editor::drawSceneTabBar() {
             const std::string label = script.path.filename().string();
             const bool selected = ImGui::BeginTabItem(label.c_str(), &open, flags);
             if (selected) {
-                uiSelected = sceneCount + static_cast<int>(scriptIndex);
+                if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+                    uiClicked = sceneCount + static_cast<int>(scriptIndex);
                 ImGui::EndTabItem();
             }
             if (!open)
@@ -1754,49 +1968,58 @@ void Editor::drawSceneTabBar() {
         ImGui::EndTabBar();
     }
 
-    // Click-to-activate (combined): a switch intent is the SELECTED TAB
-    // CHANGING in the tab bar. (Comparing the raw selection against the
-    // active tab every frame is wrong: ImGui's selection lags a frame behind
-    // out-of-band activations — it would immediately switch back.
-    // SetSelected above re-aligns ImGui within a frame or two, and only a
-    // CHANGE of selection is a user click.)
-    if (uiSelected != impl.lastUiSelectedTab && uiSelected >= 0) {
-        if (uiSelected < sceneCount) {
-            // A scene tab got selected (possibly by clicking away from a
-            // script tab): the script selection yields, the scene activates
-            // only when it is not already the active one.
+    // Click-to-activate (combined): a real click switches — a scene click
+    // yields the script selection (the scene activates only when it is not
+    // already the active one); a script click only swaps the editing
+    // surface (no scene state changes).
+    if (uiClicked >= 0) {
+        if (uiClicked < sceneCount) {
             impl.activeScriptId = -1;
-            if (uiSelected != scenes.activeIndex())
-                activateTab(uiSelected);
+            if (uiClicked != scenes.activeIndex())
+                activateTab(uiClicked);
         } else {
-            // A script tab got selected: editing-surface switch only — no
-            // scene state changes.
-            const size_t scriptIndex = static_cast<size_t>(uiSelected - sceneCount);
+            const size_t scriptIndex = static_cast<size_t>(uiClicked - sceneCount);
             if (scriptIndex < impl.scriptTabs.size())
                 impl.activeScriptId = static_cast<int64_t>(impl.scriptTabs[scriptIndex].id);
         }
     }
-    impl.lastUiSelectedTab = uiSelected;
 }
 
 /// Save / Don't Save / Cancel for the tab pending a close (opened by
 /// requestCloseTab / requestCloseScriptTab on a dirty tab; shared with the
 /// verification hook via resolveClosePrompt). ED-4: script tabs share the
 /// prompt (closePromptIsScript decides which model the answer applies to).
+/// ED-5: the SAME modal fronts project switches (AllTabs) and the app close
+/// (Quit) — the answer then applies to every open tab (see the modes).
 void Editor::drawClosePromptModal() {
     Impl& impl = *impl_;
-    if (!ImGui::BeginPopupModal("Unsaved Scene", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+    if (!ImGui::BeginPopupModal("Unsaved Changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
         return;
 
     // Resolved elsewhere (the verification hook runs outside this popup's
-    // scope): drop the stale modal.
-    if (impl.closePromptTabId < 0) {
+    // scope): drop the stale modal. Project-switch / quit prompts keep the
+    // modal until answered (no per-tab id is set — the mode decides).
+    if (impl.closePromptMode == Impl::ClosePromptMode::Tab && impl.closePromptTabId < 0) {
         ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
         return;
     }
 
-    ImGui::Text("'%s' has unsaved changes.", impl.closePromptTitle.c_str());
+    switch (impl.closePromptMode) {
+        case Impl::ClosePromptMode::Tab:
+            ImGui::Text("'%s' has unsaved changes.", impl.closePromptTitle.c_str());
+            break;
+        case Impl::ClosePromptMode::AllTabs:
+            ImGui::Text("'%s' and other open tabs have unsaved changes.",
+                        impl.closePromptTitle.c_str());
+            ImGui::TextDisabled("The answer applies to ALL open tabs (scenes + scripts).");
+            break;
+        case Impl::ClosePromptMode::Quit:
+            ImGui::Text("'%s' has unsaved changes.", impl.closePromptTitle.c_str());
+            ImGui::TextDisabled("Quitting discards ALL unsaved work (scenes, scripts, "
+                                "project).");
+            break;
+    }
     ImGui::Spacing();
 
     if (ImGui::Button("Save", ImVec2(120.0f, 0.0f))) {
@@ -1865,59 +2088,105 @@ void Editor::saveTabScene(int index) {
 
 /// Resolves the unsaved-changes prompt: Save (write, then close),
 /// Don't Save (close, discard), Cancel (abort). ED-4: the prompt is shared
-/// by scene tabs and script tabs (closePromptIsScript).
+/// by scene tabs and script tabs (closePromptIsScript). ED-5: the prompt
+/// also fronts project switches (AllTabs — the answer applies to EVERY open
+/// tab) and the app close (Quit — Save additionally writes the project).
 void Editor::resolveClosePrompt(int choice) {
     Impl& impl = *impl_;
-    if (impl.closePromptTabId < 0)
-        return;
+    const Impl::ClosePromptMode mode = impl.closePromptMode;
 
-    const uint64_t tabId = static_cast<uint64_t>(impl.closePromptTabId);
-    const bool isScript = impl.closePromptIsScript;
+    if (mode == Impl::ClosePromptMode::Tab) {
+        if (impl.closePromptTabId < 0)
+            return;
+
+        const uint64_t tabId = static_cast<uint64_t>(impl.closePromptTabId);
+        const bool isScript = impl.closePromptIsScript;
+        const std::string title = std::move(impl.closePromptTitle);
+        impl.closePromptTitle.clear();
+        impl.closePromptTabId = -1;
+        impl.closePromptIsScript = false;
+
+        if (isScript) {
+            for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+                if (impl.scriptTabs[index].id != tabId)
+                    continue;
+                switch (choice) {
+                    case 0: // Save
+                        saveScriptTab(index);
+                        queueScriptClose(index);
+                        VLK_LOG_INFO("Editor: prompt for script '{}': saved, closing", title);
+                        break;
+                    case 1: // Don't Save
+                        queueScriptClose(index);
+                        VLK_LOG_INFO("Editor: prompt for script '{}': discarded, closing", title);
+                        break;
+                    default: // Cancel
+                        VLK_LOG_INFO("Editor: prompt for script '{}': cancelled", title);
+                        break;
+                }
+                return;
+            }
+            return; // the script tab went away meanwhile
+        }
+
+        const int index = SceneManager::get().indexOfTabId(tabId);
+        if (index < 0)
+            return;
+
+        switch (choice) {
+            case 0: // Save
+                saveTabScene(index);
+                queueCloseTab(index);
+                VLK_LOG_INFO("Editor: prompt for '{}': saved, closing tab {}", title, index);
+                break;
+            case 1: // Don't Save
+                queueCloseTab(index);
+                VLK_LOG_INFO("Editor: prompt for '{}': discarded, closing tab {}", title, index);
+                break;
+            default: // Cancel
+                VLK_LOG_INFO("Editor: prompt for '{}': cancelled", title);
+                break;
+        }
+        return;
+    }
+
+    // Project switch (AllTabs) / quit (Quit): the answer applies to every
+    // open tab.
     const std::string title = std::move(impl.closePromptTitle);
     impl.closePromptTitle.clear();
     impl.closePromptTabId = -1;
-    impl.closePromptIsScript = false;
+    impl.closePromptMode = Impl::ClosePromptMode::Tab;
 
-    if (isScript) {
-        for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
-            if (impl.scriptTabs[index].id != tabId)
-                continue;
-            switch (choice) {
-                case 0: // Save
-                    saveScriptTab(index);
-                    queueScriptClose(index);
-                    VLK_LOG_INFO("Editor: prompt for script '{}': saved, closing", title);
-                    break;
-                case 1: // Don't Save
-                    queueScriptClose(index);
-                    VLK_LOG_INFO("Editor: prompt for script '{}': discarded, closing", title);
-                    break;
-                default: // Cancel
-                    VLK_LOG_INFO("Editor: prompt for script '{}': cancelled", title);
-                    break;
-            }
-            return;
-        }
-        return; // the script tab went away meanwhile
+    if (choice == 2) { // Cancel: abort the pending switch / quit — nothing closed
+        impl.pendingProject = {};
+        impl.pendingQuit = false;
+        VLK_LOG_INFO("Editor: prompt for '{}': cancelled", title);
+        return;
     }
 
-    const int index = SceneManager::get().indexOfTabId(tabId);
-    if (index < 0)
-        return;
+    if (choice == 0) { // Save: every file-backed tab, then the project shape
+        SceneManager& scenes = SceneManager::get();
+        for (int index = 0; index < scenes.tabCount(); ++index) {
+            if (SceneTab* tab = scenes.tab(index); tab && tab->dirty)
+                saveTabScene(index);
+        }
+        for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+            if (impl.scriptTabs[index].dirty)
+                saveScriptTab(index);
+        }
+        if (impl.pendingQuit)
+            saveProject(); // persist the session shape too (no-op without a path)
+    }
 
-    switch (choice) {
-        case 0: // Save
-            saveTabScene(index);
-            queueCloseTab(index);
-            VLK_LOG_INFO("Editor: prompt for '{}': saved, closing tab {}", title, index);
-            break;
-        case 1: // Don't Save
-            queueCloseTab(index);
-            VLK_LOG_INFO("Editor: prompt for '{}': discarded, closing tab {}", title, index);
-            break;
-        default: // Cancel
-            VLK_LOG_INFO("Editor: prompt for '{}': cancelled", title);
-            break;
+    queueCloseAllTabs();
+
+    if (impl.pendingQuit) {
+        impl.pendingQuit = false;
+        VLK_LOG_INFO("Editor: prompt for '{}': quitting", title);
+        if (impl.quitCallback)
+            impl.quitCallback();
+        else
+            VLK_LOG_WARN("Editor: prompt quit without a quit callback");
     }
 }
 
@@ -1931,14 +2200,7 @@ void Editor::saveSceneAs(std::string_view relativePath) {
     Node* scene = SceneManager::get().currentScene();
     if (scene == nullptr)
         return;
-    std::string trimmed(relativePath);
-    // trim leading/trailing whitespace for the emptiness check
-    trimmed.erase(trimmed.begin(), std::find_if(trimmed.begin(), trimmed.end(),
-                                                [](unsigned char c) { return !std::isspace(c); }));
-    trimmed.erase(std::find_if(trimmed.rbegin(), trimmed.rend(),
-                               [](unsigned char c) { return !std::isspace(c); })
-                      .base(),
-                  trimmed.end());
+    const std::string trimmed = trimmedCopy(relativePath);
     if (trimmed.empty()) {
         VLK_LOG_WARN("Editor: Save Scene As requires a path");
         return;
@@ -1954,6 +2216,242 @@ void Editor::saveSceneAs(std::string_view relativePath) {
     } else {
         VLK_LOG_ERROR("Editor: failed to write scene file '{}'", path.string());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Panels — project I/O (ED-5)
+// ---------------------------------------------------------------------------
+
+/// Queues a close for every open scene + script tab. Used by the project
+/// switch / quit handoffs AFTER the unsaved prompt resolved (or when there
+/// is nothing unsaved) — never mid-prompt, so Cancel can still abort.
+void Editor::queueCloseAllTabs() {
+    Impl& impl = *impl_;
+    SceneManager& scenes = SceneManager::get();
+    const int count = scenes.tabCount();
+    for (int index = 0; index < count; ++index)
+        queueCloseTab(index);
+    for (size_t index = 0; index < impl.scriptTabs.size(); ++index)
+        queueScriptClose(index);
+}
+
+/// File > New Project: closes every open tab and resets to a fresh untitled
+/// project. The closes + the switch apply at the frame boundary (the
+/// pendingProject op runs after the queued tab/script closes).
+void Editor::requestNewProject() {
+    Impl& impl = *impl_;
+    if (impl.playState != PlayState::Stopped)
+        stop(); // a project switch ends the play session (like a tab switch)
+
+    if (impl.initialized && (impl.anySceneTabDirty() || impl.anyScriptTabDirty())) {
+        // One shared prompt; the answer applies to ALL open tabs (Save saves
+        // every file-backed tab, Cancel aborts the switch).
+        impl.pendingProject = {Impl::PendingProjectOp::Kind::New, {}};
+        impl.closePromptMode = Impl::ClosePromptMode::AllTabs;
+        impl.closePromptTitle = impl.firstUnsavedTitle();
+        // Host-window scope: the modal is begun in drawMainWindow.
+        ImGui::OpenPopup("Unsaved Changes");
+        VLK_LOG_INFO("Editor: new project requested over unsaved tabs ('{}') — prompting",
+                     impl.closePromptTitle);
+        return;
+    }
+
+    impl.pendingProject = {Impl::PendingProjectOp::Kind::New, {}};
+    queueCloseAllTabs();
+    VLK_LOG_INFO("Editor: new project requested ({} tab(s) queued to close)",
+                 SceneManager::get().tabCount());
+}
+
+/// File > Open Project / recents / a .vproj double-click in the browser:
+/// closes every open tab (one shared unsaved prompt when needed), then reads
+/// the .vproj and restores its scene tabs + active scene (applied at the
+/// frame boundary).
+void Editor::requestOpenProject(const std::filesystem::path& file) {
+    Impl& impl = *impl_;
+    std::filesystem::path target = file.is_relative() ? fs::Paths::assetPath(file.string())
+                                                      : file.lexically_normal();
+    if (!fs::fileExists(target.string())) {
+        VLK_LOG_ERROR("Editor: project file '{}' does not exist", target.string());
+        return;
+    }
+
+    if (impl.playState != PlayState::Stopped)
+        stop(); // a project switch ends the play session (like a tab switch)
+
+    if (impl.initialized && (impl.anySceneTabDirty() || impl.anyScriptTabDirty())) {
+        // One shared prompt; the answer applies to ALL open tabs.
+        impl.pendingProject = {Impl::PendingProjectOp::Kind::Open, std::move(target)};
+        impl.closePromptMode = Impl::ClosePromptMode::AllTabs;
+        impl.closePromptTitle = impl.firstUnsavedTitle();
+        // Host-window scope: the modal is begun in drawMainWindow.
+        ImGui::OpenPopup("Unsaved Changes");
+        VLK_LOG_INFO("Editor: open project '{}' over unsaved tabs ('{}') — prompting",
+                     impl.pendingProject.path.string(), impl.closePromptTitle);
+        return;
+    }
+
+    impl.pendingProject = {Impl::PendingProjectOp::Kind::Open, std::move(target)};
+    queueCloseAllTabs();
+    VLK_LOG_INFO("Editor: open project '{}' — closing {} tab(s) first",
+                 impl.pendingProject.path.string(), SceneManager::get().tabCount());
+}
+
+/// File > Save Project: writes the session shape (open scene tabs in tab
+/// order, active index, name) + recents to the current project file. The
+/// SCENES' CONTENT is not touched (scene saves go through File > Save
+/// Scene); untitled in-memory tabs are not persisted. No-op before the
+/// first saveProjectAs().
+void Editor::saveProject() {
+    Impl& impl = *impl_;
+    if (impl.projectPath.empty()) {
+        VLK_LOG_WARN("Editor: Save Project needs a file — use Save Project As...");
+        return;
+    }
+    Project::touchRecent(impl.project, impl.projectPath);
+    const ProjectData data = impl.captureProjectData();
+    if (Project::save(impl.projectPath, data)) {
+        impl.savedProject = data;
+        VLK_LOG_INFO("Editor: project '{}' saved to '{}'", data.name,
+                     impl.projectPath.string());
+    }
+}
+
+/// File > Save Project As...: writes the session shape to `path`
+/// (asset-relative or absolute; ".vproj" appended when missing) and re-points
+/// Save Project there. A still-default project name adopts the file stem so
+/// the title bar reflects the file.
+void Editor::saveProjectAs(std::string_view path) {
+    Impl& impl = *impl_;
+    const std::string trimmed = trimmedCopy(path);
+    if (trimmed.empty()) {
+        VLK_LOG_WARN("Editor: Save Project As requires a path");
+        return;
+    }
+    std::string withExtension = trimmed;
+    if (fs::extension(withExtension) != "vproj")
+        withExtension += ".vproj";
+    std::filesystem::path target(withExtension);
+    target = target.is_relative() ? fs::Paths::assetPath(withExtension)
+                                  : target.lexically_normal();
+
+    if (impl.project.name == ProjectData{}.name)
+        impl.project.name = target.stem().string();
+
+    Project::touchRecent(impl.project, target);
+    const ProjectData data = impl.captureProjectData();
+    if (Project::save(target, data)) {
+        impl.projectPath = target.lexically_normal();
+        impl.projectActive = true;
+        impl.savedProject = data;
+        VLK_LOG_INFO("Editor: project '{}' saved to '{}'", data.name, target.string());
+    }
+}
+
+/// File > Quit: with unsaved work (dirty scene/script tabs, or an active
+/// project whose shape differs from its file) the shared unsaved-changes
+/// prompt runs first — Save writes every file-backed scene/script + the
+/// project, Don't Save discards everything, Cancel stays. Clean sessions
+/// quit directly; headless (no prompt UI) always quits directly.
+void Editor::requestQuit() {
+    Impl& impl = *impl_;
+    const bool unsaved = impl.anySceneTabDirty() || impl.anyScriptTabDirty() ||
+                         impl.projectShapeDirty();
+    if (unsaved && impl.initialized) {
+        impl.pendingQuit = true;
+        impl.closePromptMode = Impl::ClosePromptMode::Quit;
+        impl.closePromptTitle = impl.firstUnsavedTitle();
+        // Host-window scope: the modal is begun in drawMainWindow.
+        ImGui::OpenPopup("Unsaved Changes");
+        VLK_LOG_INFO("Editor: quit requested over unsaved work ('{}') — prompting",
+                     impl.closePromptTitle);
+        return;
+    }
+    if (impl.quitCallback)
+        impl.quitCallback();
+    else
+        VLK_LOG_WARN("Editor: no quit callback wired; ignoring Quit");
+}
+
+/// The right-aligned menu-bar project title: "name — file.vproj" once a
+/// project file backs the session ("name" alone before that), an asterisk
+/// while the session shape is unsaved.
+void Editor::drawProjectTitle() {
+    Impl& impl = *impl_;
+    std::string title = impl.project.name;
+    if (!impl.projectPath.empty())
+        title += std::format(" \u2014 {}", impl.projectPath.filename().string());
+    if (impl.projectShapeDirty())
+        title += " *";
+    const ImVec2 size = ImGui::CalcTextSize(title.c_str());
+    const float pad = ImGui::GetStyle().FramePadding.x;
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - size.x - pad);
+    ImGui::TextDisabled("%s", title.c_str());
+}
+
+/// The pending project switch (New/Open), applied AFTER the queued tab/script
+/// closes drained every tab — same frame boundary, same GPU-lifetime rules
+/// (the switch attaches a fresh tree). Open reads the .vproj, opens each
+/// stored scene as a tab (missing files are skipped with a warning) and
+/// activates the stored active scene (clamped to the last tab that opened).
+void Editor::applyPendingProjectOp() {
+    Impl& impl = *impl_;
+    if (impl.pendingProject.kind == Impl::PendingProjectOp::Kind::None)
+        return;
+    SceneManager& scenes = SceneManager::get();
+    if (scenes.tabCount() > 0 || !impl.scriptTabs.empty())
+        return; // tabs still draining — retry at the next boundary
+
+    const bool open = impl.pendingProject.kind == Impl::PendingProjectOp::Kind::Open;
+    const std::filesystem::path path = impl.pendingProject.path;
+    impl.pendingProject = {};
+
+    if (!open) { // New: fresh untitled session (tabs are gone already)
+        impl.project = ProjectData{};
+        impl.projectPath.clear();
+        impl.projectActive = true;
+        impl.savedProject = impl.project;
+        impl.selected = nullptr;
+        VLK_LOG_INFO("Editor: new project started");
+        return;
+    }
+
+    ProjectData data;
+    if (!Project::load(path, data)) {
+        VLK_LOG_ERROR("Editor: project '{}' could not be opened", path.string());
+        return; // the (now empty) session stays; the user can retry
+    }
+
+    impl.selected = nullptr;
+    std::vector<int> opened;
+    opened.reserve(data.openScenes.size());
+    for (const std::string& entry : data.openScenes) {
+        const std::filesystem::path scenePath = Project::resolveKey(entry);
+        const int index = scenes.openScene(scenePath);
+        if (index >= 0) {
+            opened.push_back(index);
+        } else {
+            VLK_LOG_WARN("Editor: project '{}': scene '{}' could not be opened (skipped)",
+                         path.string(), entry);
+        }
+    }
+
+    impl.project = std::move(data);
+    impl.projectPath = path.lexically_normal();
+    impl.projectActive = true;
+    Project::touchRecent(impl.project, impl.projectPath); // File > Open Recent Project
+
+    int target = impl.project.activeScene;
+    if (target < 0 || target >= static_cast<int>(opened.size()))
+        target = static_cast<int>(opened.size()) - 1; // clamp after skips
+    if (target >= 0)
+        scenes.activateScene(opened[static_cast<size_t>(target)]);
+
+    // The normalized baseline: the shape AS the session now holds it (a
+    // hand-written file with different path spellings reads back clean).
+    impl.savedProject = impl.captureProjectData();
+    VLK_LOG_INFO("Editor: project '{}' opened from '{}' ({} scene tab(s), active {})",
+                 impl.project.name, path.string(), opened.size(),
+                 impl.savedProject.activeScene);
 }
 
 // ---------------------------------------------------------------------------
@@ -3238,6 +3736,12 @@ void Editor::openBrowserEntry(const BrowserRow& row) {
         case AssetBrowser::FileAction::MeshInfo:
             impl.pendingMeshInfoPath = row.relPath;
             break;
+        case AssetBrowser::FileAction::OpenProject:
+            // ED-5: the browser is the Open Project picker (File > Open
+            // Project... pre-filters the panel on ".vproj"). The request
+            // prompts over unsaved tabs itself.
+            requestOpenProject(row.path);
+            break;
         case AssetBrowser::FileAction::None:
             VLK_LOG_INFO("Editor: browser: no action for '{}'", row.relPath);
             break;
@@ -3382,9 +3886,10 @@ void Editor::requestCloseScriptTab(size_t index) {
     if (script.dirty && impl.initialized) {
         impl.closePromptTabId = static_cast<int64_t>(script.id);
         impl.closePromptIsScript = true;
+        impl.closePromptMode = Impl::ClosePromptMode::Tab;
         impl.closePromptTitle = script.path.filename().string();
         // Host-window scope: the modal is begun in drawMainWindow.
-        ImGui::OpenPopup("Unsaved Scene");
+        ImGui::OpenPopup("Unsaved Changes");
         VLK_LOG_INFO("Editor: close requested for unsaved script tab '{}' — prompting",
                      impl.closePromptTitle);
         return;
@@ -3416,6 +3921,8 @@ void Editor::applyPendingScriptOps() {
         if (it == impl.scriptTabs.end())
             continue; // already gone
         const std::string name = it->path.filename().string();
+        if (static_cast<int64_t>(it->id) == impl.activeScriptId)
+            impl.activeScriptId = -1; // the editing surface follows its tab
         impl.scriptTabs.erase(it);
         VLK_LOG_INFO("Editor: script tab closed ('{}')", name);
     }
@@ -3804,6 +4311,171 @@ void Editor::updateBrowserDebugHook() {
                 break;
         }
         ++impl.browserDebugCursor;
+    }
+}
+
+/// Verification hook for ED-5 (sibling of the pick/play/tab/browser hooks):
+/// with VLK_EDITOR_PROJECT_DEBUG set, the editor drives the project
+/// lifecycle on a fixed script — sandbox runs can prove save → quit →
+/// relaunch → open → tabs restored without input automation. Value:
+/// semicolon-separated steps, run in order —
+///     "newproj"      File > New Project (closes all tabs, fresh session)
+///     "open:PATH"    open a .vproj (asset-relative or absolute)
+///     "save"         File > Save Project (the current project file)
+///     "saveto:PATH"  File > Save Project As... equivalent
+///     "addscene:REL" open an asset-relative scene as a new tab
+///     "activate:N"   activateTab(N) — queued; follow with wait:N
+///     "scenes"       log the session (name/path/dirty/recents + every
+///                    scene tab with index/title/path/active marker)
+///     "answer:save|dont|cancel"  resolve the pending unsaved prompt
+///     "wait:N"       gate the following steps for N editor frames
+///     "quit"         invoke the editor quit callback (graceful shutdown)
+/// Example (save run): "newproj;wait:5;addscene:scenes/ed5_a.scene;
+/// addscene:scenes/ed5_b.scene;activate:1;wait:40;scenes;
+/// saveto:ed5_project.vproj;wait:10;scenes;quit" — then relaunch with
+/// "open:ed5_project.vproj;wait:40;scenes;quit" to prove the restore.
+/// Inert without the env var.
+void Editor::updateProjectDebugHook() {
+    Impl& impl = *impl_;
+    const uint64_t frame = ++impl.projectDebugFrame;
+
+    if (!impl.projectDebugParsed) {
+        impl.projectDebugParsed = true;
+        if (const char* spec = std::getenv("VLK_EDITOR_PROJECT_DEBUG")) {
+            std::string_view rest = spec;
+            bool allParsed = true;
+            while (allParsed && !rest.empty()) {
+                const size_t separator = rest.find(';');
+                const std::string_view item = rest.substr(
+                    0, separator == std::string_view::npos ? rest.size() : separator);
+                rest = separator == std::string_view::npos
+                    ? std::string_view{}
+                    : rest.substr(separator + 1);
+                auto push = [&](Impl::ProjectDebugStep::Kind kind, std::string text = {},
+                                int64_t index = 0) {
+                    Impl::ProjectDebugStep step;
+                    step.kind = kind;
+                    step.text = std::move(text);
+                    step.index = index;
+                    impl.projectDebugSteps.push_back(std::move(step));
+                };
+                if (item == "quit") {
+                    push(Impl::ProjectDebugStep::Kind::Quit);
+                } else if (item == "newproj") {
+                    push(Impl::ProjectDebugStep::Kind::NewProj);
+                } else if (item == "save") {
+                    push(Impl::ProjectDebugStep::Kind::Save);
+                } else if (item == "scenes") {
+                    push(Impl::ProjectDebugStep::Kind::Scenes);
+                } else if (item.rfind("saveto:", 0) == 0) {
+                    push(Impl::ProjectDebugStep::Kind::SaveTo, std::string(item.substr(7)));
+                } else if (item.rfind("open:", 0) == 0) {
+                    push(Impl::ProjectDebugStep::Kind::Open, std::string(item.substr(5)));
+                } else if (item.rfind("addscene:", 0) == 0) {
+                    push(Impl::ProjectDebugStep::Kind::AddScene, std::string(item.substr(9)));
+                } else if (item.rfind("activate:", 0) == 0) {
+                    push(Impl::ProjectDebugStep::Kind::Activate, {},
+                         std::atoll(std::string(item.substr(9)).c_str()));
+                } else if (item.rfind("answer:", 0) == 0) {
+                    const std::string verb = std::string(item.substr(7));
+                    const int64_t choice = verb == "save"  ? 0
+                        : verb == "dont"                  ? 1
+                                                          : 2;
+                    push(Impl::ProjectDebugStep::Kind::Answer, verb, choice);
+                } else if (item.rfind("wait:", 0) == 0) {
+                    Impl::ProjectDebugStep step;
+                    step.kind = Impl::ProjectDebugStep::Kind::Wait;
+                    step.frames = std::strtoull(std::string(item.substr(5)).c_str(),
+                                                nullptr, 10);
+                    impl.projectDebugSteps.push_back(std::move(step));
+                } else {
+                    allParsed = false;
+                }
+            }
+            if (allParsed && !impl.projectDebugSteps.empty()) {
+                VLK_LOG_INFO("Editor: project-debug script armed ({} steps)",
+                             impl.projectDebugSteps.size());
+            } else {
+                VLK_LOG_WARN("Editor: VLK_EDITOR_PROJECT_DEBUG='{}' not understood "
+                             "(expected 'newproj'/'open:PATH'/'save'/'saveto:PATH'/"
+                             "'addscene:REL'/'activate:N'/'scenes'/"
+                             "'answer:save|dont|cancel'/'wait:N'/'quit', "
+                             "semicolon-separated)",
+                             spec);
+                impl.projectDebugSteps.clear();
+            }
+        }
+    }
+
+    while (impl.projectDebugCursor < impl.projectDebugSteps.size() &&
+           frame >= impl.projectDebugDueFrame) {
+        const Impl::ProjectDebugStep& step =
+            impl.projectDebugSteps[impl.projectDebugCursor];
+        switch (step.kind) {
+            case Impl::ProjectDebugStep::Kind::Wait:
+                impl.projectDebugDueFrame = frame + step.frames;
+                break;
+            case Impl::ProjectDebugStep::Kind::NewProj:
+                VLK_LOG_INFO("Editor: project-debug -> new project");
+                requestNewProject();
+                break;
+            case Impl::ProjectDebugStep::Kind::Open:
+                VLK_LOG_INFO("Editor: project-debug -> open '{}'", step.text);
+                requestOpenProject(step.text);
+                break;
+            case Impl::ProjectDebugStep::Kind::Save:
+                VLK_LOG_INFO("Editor: project-debug -> save");
+                saveProject();
+                break;
+            case Impl::ProjectDebugStep::Kind::SaveTo:
+                VLK_LOG_INFO("Editor: project-debug -> save as '{}'", step.text);
+                saveProjectAs(step.text);
+                break;
+            case Impl::ProjectDebugStep::Kind::AddScene: {
+                const std::filesystem::path path = fs::Paths::assetPath(step.text);
+                const int index = SceneManager::get().openScene(path);
+                VLK_LOG_INFO("Editor: project-debug add scene '{}' -> tab {}", step.text,
+                             index);
+                break;
+            }
+            case Impl::ProjectDebugStep::Kind::Activate:
+                VLK_LOG_INFO("Editor: project-debug -> activate tab {}", step.index);
+                activateTab(static_cast<int>(step.index));
+                break;
+            case Impl::ProjectDebugStep::Kind::Scenes: {
+                SceneManager& scenes = SceneManager::get();
+                VLK_LOG_INFO("Editor: project-debug session name='{}' path='{}' dirty={} "
+                             "recents={} ({} scene tab(s), active {})",
+                             impl.project.name, impl.projectPath.string(),
+                             impl.projectShapeDirty(), impl.project.recentProjects.size(),
+                             scenes.tabCount(), scenes.activeIndex());
+                for (int index = 0; index < scenes.tabCount(); ++index) {
+                    const SceneTab* tab = scenes.tab(index);
+                    VLK_LOG_INFO("Editor: project-debug   tab {}: title='{}' path='{}' "
+                                 "dirty={} active={} tree={}",
+                                 index, tab->title(), tab->path.string(), tab->dirty,
+                                 index == scenes.activeIndex(),
+                                 tab->root
+                                     ? std::format("attached root '{}' ({} nodes)",
+                                                   tab->root->name(),
+                                                   countNodes(tab->root.get()))
+                                     : std::string("suspended (serialized state)"));
+                }
+                break;
+            }
+            case Impl::ProjectDebugStep::Kind::Answer:
+                VLK_LOG_INFO("Editor: project-debug -> answer '{}'", step.text);
+                resolveClosePrompt(static_cast<int>(step.index));
+                break;
+            case Impl::ProjectDebugStep::Kind::Quit:
+                VLK_LOG_INFO("Editor: project-debug quit");
+                if (impl.quitCallback)
+                    impl.quitCallback();
+                else
+                    VLK_LOG_WARN("Editor: project-debug quit without a quit callback");
+                break;
+        }
+        ++impl.projectDebugCursor;
     }
 }
 

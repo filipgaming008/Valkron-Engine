@@ -2,6 +2,7 @@
 
 #include "vlk/Core/Defines.hpp"
 #include "vlk/Editor/AssetBrowser.hpp"
+#include "vlk/Editor/Project.hpp"
 
 #include <glm/glm.hpp>
 
@@ -86,6 +87,17 @@ enum class PlayState { Stopped, Playing, Paused };
 ///    model); their editing surface is a "Script Editor" window docked with
 ///    the Viewport. Saving a script does NOT hot-reload running LuaScripts
 ///    (they re-read their source on scene reload/play).
+///  - Project save/load (ED-5): File > New/Open/Save/Save As Project manage a
+///    `.vproj` file (ProjectData: name, open scene files in tab order, the
+///    active scene, recent projects — JSON through the engine Serializer).
+///    Opening or creating a project closes the open tabs first (ONE shared
+///    Save / Don't Save / Cancel prompt when unsaved work exists — the answer
+///    applies to all tabs), then restores the stored scene tabs and activates
+///    the stored active scene. The project title ("name — file.vproj", an
+///    asterisk while unsaved) shows right-aligned in the menu bar row; the
+///    Assets panel pre-filtered on ".vproj" is the Open Project picker; a
+///    File > Open Recent Project submenu lists the persisted recents.
+///    File > Quit prompts over unsaved scenes/scripts/project shape.
 class VLK_API Editor {
 public:
     Editor();
@@ -159,6 +171,43 @@ public:
     /// stops playback first. Without an initialized editor (headless) a
     /// dirty tab closes immediately (there is no prompt UI).
     void requestCloseTab(int index);
+
+    // -- Project (ED-5) ---------------------------------------------------------
+    /// The live project session (name + recents; the open scenes and the
+    /// active index live in the SceneManager's tabs). Default-constructed
+    /// until a project is created/opened.
+    const ProjectData& projectData() const;
+    /// The current project file (empty = never saved — "Save Project" is
+    /// unavailable until "Save Project As..." points it at a file).
+    const std::filesystem::path& projectPath() const;
+    /// True when a project is active and the live session shape (open scene
+    /// tabs in tab order, active index, name) differs from the last
+    /// saved/loaded state. Untitled in-memory scene tabs are not persisted —
+    /// they never count toward the saved shape. A session without a project
+    /// file is never project-dirty (unsaved scene/script CONTENT still prompts
+    /// via the tab dirty flags).
+    bool isProjectDirty() const;
+    /// File > New Project: closes all open tabs (one shared unsaved-changes
+    /// prompt when any is dirty; headless the tabs close directly) and resets
+    /// to a fresh untitled project. Applied at the frame boundary like the
+    /// tab operations.
+    void requestNewProject();
+    /// File > Open Project / recents / a .vproj double-click in the asset
+    /// browser: closes all open tabs (one shared prompt when any is dirty),
+    /// then reads the .vproj and restores its scene tabs, activating the
+    /// stored active scene (missing scenes are skipped with a warning; the
+    /// index clamps to the last tab that opened). An inert file is a logged
+    /// no-op.
+    void requestOpenProject(const std::filesystem::path& file);
+    /// Writes the current session shape + recents to the project file (the
+    /// File > Save Project path). No-op (logged) before the first
+    /// saveProjectAs().
+    void saveProject();
+    /// File > Save Project As...: writes the session shape to `path`
+    /// (asset-relative or absolute; ".vproj" appended when missing) and
+    /// re-points saveProject() there. A still-default project name adopts the
+    /// file stem so the title bar reflects the file.
+    void saveProjectAs(std::string_view path);
 
     // -- Editor camera ---------------------------------------------------------
     /// The viewport's fly camera state. While on, the editor binds its own
@@ -293,6 +342,8 @@ private:
     /// Queued script closes, applied by applyPendingNodeDestruction() (the
     /// top tab bar is mid-iteration when a close is requested).
     void applyPendingScriptOps();
+
+    // -- Project (ED-5) -----------------------------------------------------------
     /// The texture preview popup (opened by a browser double-click or the
     /// verification hook): resolves the asset through
     /// Renderer::getTextureView and displays it via ImGui_ImplVulkan_AddTexture
@@ -305,6 +356,29 @@ private:
     /// from the semicolon-separated VLK_EDITOR_BROWSER_DEBUG grammar (see
     /// the .cpp).
     void updateBrowserDebugHook();
+
+    // -- Project (ED-5) -----------------------------------------------------------
+    /// File > Quit: with unsaved work (dirty scene/script tabs, or an active
+    /// project whose shape differs from its file) the shared unsaved-changes
+    /// prompt runs first — Save writes every file-backed scene/script + the
+    /// project, Don't Save discards everything, Cancel stays. Clean sessions
+    /// quit directly; headless (no prompt UI) always quits directly.
+    void requestQuit();
+    /// The right-aligned menu-bar project title ("name — file.vproj", an
+    /// asterisk while the session shape is unsaved). The OS window title is
+    /// the app's (Window has no runtime retitle; the editor owns this row).
+    void drawProjectTitle();
+    /// Queues a close for every open scene + script tab (the project-switch /
+    /// quit handoffs; the unsaved prompt resolves FIRST when work is dirty).
+    void queueCloseAllTabs();
+    /// Queued project switch applied by applyPendingNodeDestruction() AFTER
+    /// the tab/script closes drained every tab: the actual New/Open (reads
+    /// the .vproj, opens its scene tabs, activates the stored active scene).
+    void applyPendingProjectOp();
+    /// Verification hook (inert without the env var): drives new-project/
+    /// open/save/add-scene/activate and logs the session from the
+    /// semicolon-separated VLK_EDITOR_PROJECT_DEBUG grammar (see the .cpp).
+    void updateProjectDebugHook();
 
     void drawViewportPanel();
     void drawStatsPanel();

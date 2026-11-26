@@ -38,8 +38,9 @@ public:
     ///   .lua              -> EditScript     (script editor tab, full editing + save)
     ///   .png/.jpg/.jpeg   -> PreviewTexture (renderer texture view preview)
     ///   .gltf/.glb/.obj/.stl/.ply -> MeshInfo (read-only name/counts popup)
+    ///   .vproj            -> OpenProject    (editor project file, ED-5)
     ///   anything else     -> None           (no action)
-    enum class FileAction { None, OpenScene, EditScript, PreviewTexture, MeshInfo };
+    enum class FileAction { None, OpenScene, EditScript, PreviewTexture, MeshInfo, OpenProject };
     static FileAction actionFor(const std::filesystem::path& file);
 
     // -- Script tab file I/O (the editor's script tabs save/load through

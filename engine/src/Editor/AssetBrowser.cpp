@@ -23,6 +23,8 @@ AssetBrowser::FileAction AssetBrowser::actionFor(const std::filesystem::path& fi
         return FileAction::PreviewTexture;
     if (ext == "gltf" || ext == "glb" || ext == "obj" || ext == "stl" || ext == "ply")
         return FileAction::MeshInfo;
+    if (ext == "vproj")
+        return FileAction::OpenProject; // ED-5: project files open from the browser
     return FileAction::None;
 }
 
