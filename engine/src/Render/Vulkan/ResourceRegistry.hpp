@@ -1,6 +1,7 @@
 #pragma once
 
 #include "UploadPool.hpp"
+#include "View.hpp"
 #include "vlk/Render/Material.hpp"
 #include "vlk/Render/Mesh.hpp"
 #include "vlk/Render/Renderer.hpp"
@@ -12,6 +13,7 @@
 
 #include <glm/glm.hpp>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -23,8 +25,12 @@ namespace render {
 
 struct PassGraph;
 
-/// Camera data for the mesh pipeline (std140: view + projection). One
-/// slice per frame in flight inside a single persistently mapped buffer.
+// -- Named views (ED-8.1) -----------------------------------------------------
+// The named camera views live in View.hpp (shared with PassGraph — the two
+// units must not include each other; see View.hpp).
+
+/// Camera data for the mesh pipeline (std140: view + projection). One slice
+/// per (view, frame in flight) inside a single persistently mapped buffer.
 /// (Formerly Renderer::Impl::CameraUbo.)
 struct CameraUbo {
     glm::mat4 view;
@@ -84,21 +90,30 @@ struct CachedMeshAsset {
 /// the Vulkan state keyed by the public handle ids.
 struct ResourceRegistry {
     // -- Camera UBO ------------------------------------------------------------
-    /// One persistently mapped UBO with a slice per frame in flight;
-    /// updateCameraUbo() rewrites the active slice from the camera and
-    /// flushes it for the GPU.
+    /// One persistently mapped UBO with a slice per (view, frame in flight);
+    /// updateCameraUbo() rewrites each view's active slice from that view's
+    /// bound camera and flushes it for the GPU.
     void createCameraUbo(const RenderDevice& context);
     void destroyCameraUbo(const RenderDevice& context);
-    /// Uploads the active camera's view/projection (aspect from the open
-    /// scene pass's target extent) into slice `frameIndex`.
-    void updateCameraUbo(const RenderDevice& context, VkExtent2D extent, uint32_t frameIndex);
+    /// Uploads each view's active camera view/projection (aspect from the
+    /// per-view scene-pass target extents, element-aligned with kGameView/
+    /// kEditorView) into slice (view * MAX_FRAMES_IN_FLIGHT + frameIndex).
+    void updateCameraUbo(const RenderDevice& context,
+                         const std::array<VkExtent2D, kViewCount>& extents,
+                         uint32_t frameIndex);
 
-    /// Binds the camera node whose view/projection feed the scene pass's
-    /// camera UBO (the facade's setCamera()).
-    void setCamera(const CameraNode* camera) { cameraNode_ = camera; }
-    /// The last pointer handed to setCamera(), or nullptr before the first
-    /// bind (the facade's activeCamera()).
-    const CameraNode* boundCamera() const { return cameraNode_; }
+    /// Binds the camera whose view/projection feed the GAME view's camera
+    /// UBO slices (the facade's setCamera() — ED-8.1: the Game window's view;
+    /// with the default single-view pipeline this is also the view the editor
+    /// preview renders).
+    void setCamera(const CameraNode* camera) { cameraNodes_[kGameView] = camera; }
+    /// Binds the EDITOR view's camera (the facade's setEditorCamera()) — the
+    /// view the editor preview renders when the pipeline declares an
+    /// editor-view scene pass (ED-8.1).
+    void setEditorCamera(const CameraNode* camera) { cameraNodes_[kEditorView] = camera; }
+    /// The camera bound to `view` (kGameView/kEditorView), or nullptr before
+    /// the first bind.
+    const CameraNode* boundCamera(uint32_t view) const { return cameraNodes_[view]; }
 
     // -- Lifecycle ---------------------------------------------------------------
     /// Material descriptor infra: set layout (binding 0: albedo combined
@@ -207,9 +222,10 @@ struct ResourceRegistry {
     void* cameraUboMapped = nullptr;
 
 private:
-    /// Milestone A1/A2: active camera feeding the scene pass's camera UBO.
-    const CameraNode* cameraNode_ = nullptr;
-    bool warnedNoCamera_ = false;
+    /// ED-8.1: per-view bound cameras (kGameView = setCamera,
+    /// kEditorView = setEditorCamera) feeding the view-major camera UBO.
+    std::array<const CameraNode*, kViewCount> cameraNodes_{};
+    std::array<bool, kViewCount> warnedNoCamera_{};
 };
 
 } // namespace render

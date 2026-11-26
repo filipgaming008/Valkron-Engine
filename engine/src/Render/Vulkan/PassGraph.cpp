@@ -1,5 +1,6 @@
 #include "PassGraph.hpp"
 
+#include "View.hpp"
 #include "vlk/Core/FileSystem.hpp"
 #include "vlk/Core/Log.hpp"
 
@@ -19,6 +20,17 @@ namespace {
 constexpr std::string_view kSwapchainTarget = "swapchain";
 constexpr std::string_view kScenePassKind = "scene";
 constexpr std::string_view kPostPassKind = "post";
+
+/// ED-8.1: named camera views a scene pass may declare ("view" key). Each
+/// maps onto a camera UBO slice range + bound CameraNode (render::kGameView /
+/// render::kEditorView); -1 marks an unknown name (validation error).
+int32_t viewIndexForName(std::string_view name) {
+    if (name.empty() || name == "game")
+        return static_cast<int32_t>(render::kGameView);
+    if (name == "editor")
+        return static_cast<int32_t>(render::kEditorView);
+    return -1;
+}
 
 // -- Render pass / framebuffers ----------------------------------------------
 
@@ -251,6 +263,12 @@ bool validatePipelineStructure(const RenderPipeline& pipeline, std::string& erro
             }
         }
 
+        // ED-8.1: scene passes render a named camera view ("game" default /
+        // "editor"); unknown names would silently bind no camera UBO slice.
+        if (desc.kind == kScenePassKind && viewIndexForName(desc.view) < 0)
+            return fail(std::format("pass '{}': unknown view '{}' (expected 'game' or 'editor')",
+                                    desc.name, desc.view));
+
         if (desc.kind == kPostPassKind) {
             if (desc.inputs.empty())
                 return fail(std::format("post pass '{}': at least one input target is required", desc.name));
@@ -376,6 +394,35 @@ int32_t PassGraph::indexOfTarget(std::string_view name) const {
     return -1;
 }
 
+/// ED-8.1: true when any scene pass declares the "editor" view — the editor
+/// preview then renders that view (its own camera) instead of the "game" one.
+bool PassGraph::hasEditorView() const {
+    for (size_t index = 0; index < pipeline.passes().size(); ++index) {
+        if (pipeline.passes()[index].kind == kScenePassKind &&
+            passRuntimes[index].viewIndex == render::kEditorView)
+            return true;
+    }
+    return false;
+}
+
+/// The render-target extent of the first scene pass declaring `view` — the
+/// aspect its camera UBO uses. Offscreen targets follow the swapchain extent
+/// when sized 0x0; `fallback` when no scene pass renders the view.
+VkExtent2D PassGraph::extentForView(uint32_t view, VkExtent2D fallback) const {
+    for (size_t index = 0; index < pipeline.passes().size() && index < passRuntimes.size();
+         ++index) {
+        const RenderPassDesc& desc = pipeline.passes()[index];
+        if (desc.kind != kScenePassKind || passRuntimes[index].viewIndex != view)
+            continue;
+        if (desc.target == kSwapchainTarget)
+            return swapchain.extent;
+        const int32_t targetIndex = indexOfTarget(desc.target);
+        if (targetIndex >= 0)
+            return offscreenTargets[static_cast<size_t>(targetIndex)].extent;
+    }
+    return fallback;
+}
+
 /// Tears down all per-pass GPU state and offscreen targets. Must run with the
 /// device idle (shutdown path or recreateSwapchain/applyPipeline wait first).
 void PassGraph::destroyPipelineRuntime(const RenderDevice& context) {
@@ -447,6 +494,10 @@ void PassGraph::createPipelineRuntime(const RenderDevice& context) {
         const RenderPassDesc& desc = passes[index];
         PassRuntime& runtime = passRuntimes[index];
         runtime.isPost = (desc.kind == kPostPassKind);
+        // ED-8.1: the named camera view this scene pass renders (the default
+        // "game" parses to kGameView; validated above for scene passes).
+        runtime.viewIndex = static_cast<uint32_t>(
+            std::max<int32_t>(viewIndexForName(desc.view), 0));
 
         // Swapchain passes share the present render pass and per-image
         // framebuffers; offscreen passes get their own render pass (final
@@ -576,9 +627,14 @@ void PassGraph::createPipelineRuntime(const RenderDevice& context) {
                 VLK_VK_CHECK(vkAllocateDescriptorSets(device, &allocateInfo,
                                                       &runtime.meshCameraSets[frame]));
 
+                // ED-8.1: the set points at THIS pass's view slice range of
+                // the shared camera UBO (view-major layout, see
+                // ResourceRegistry::updateCameraUbo).
+                const VkDeviceSize sliceIndex =
+                    static_cast<VkDeviceSize>(runtime.viewIndex * MAX_FRAMES_IN_FLIGHT + frame);
                 VkDescriptorBufferInfo bufferInfo{};
                 bufferInfo.buffer = links.cameraUboBuffer;
-                bufferInfo.offset = static_cast<VkDeviceSize>(frame) * links.cameraUboSliceSize;
+                bufferInfo.offset = sliceIndex * links.cameraUboSliceSize;
                 bufferInfo.range = links.cameraUboSliceSize;
 
                 VkWriteDescriptorSet write{};

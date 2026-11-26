@@ -98,6 +98,18 @@ struct Renderer::Impl {
     /// into the final swapchain pass by endFrame().
     void* pendingImGuiDrawData = nullptr;
 
+    /// ED-8.1: the mesh draws recorded this frame (by the drawMesh overloads,
+    /// which also record them into the open first scene pass). endFrame()
+    /// replays them into every further scene pass so a second view renders
+    /// the same geometry with ITS camera UBO slice.
+    struct PendingDraw {
+        uint32_t meshId = 0;
+        uint32_t materialId = 0;      // 0 = legacy tint path (default material)
+        uint32_t paramsOffset = 0;    // material ring slice offset (legacy path)
+        glm::mat4 model;
+    };
+    std::vector<PendingDraw> frameDraws;
+
     CommandBuffer activeCommandBuffer;
     /// Extent of the target the open (first) scene pass renders into; the
     /// demo geometry scales its aspect ratio against it.
@@ -119,6 +131,48 @@ struct Renderer::Impl {
 
     bool resizeDirty = false;
     bool recreateAfterPresent = false;
+
+    /// ED-8: the runtime generation the offscreen targets were last primed
+    /// for (see primeOffscreenTargets()).
+    uint32_t primedGeneration = 0;
+
+    /// Fresh offscreen targets are created in UNDEFINED layout, but their
+    /// color views are handed to ImGui descriptors (the editor preview, the
+    /// ED-8 Game window) that can sample them OUTSIDE the renderer's own
+    /// submissions — with multi-viewport, the secondary-viewport command
+    /// buffers run between the renderer's frames, and on the frame a runtime
+    /// rebuild (resize / pipeline apply) replaced the targets, such a sample
+    /// would read a still-UNDEFINED image (VUID-vkCmdDraw-None-09600, caught
+    /// by resizing during play). After every pass-runtime rebuild each new
+    /// target image is therefore pre-transitioned to SHADER_READ_ONLY_OPTIMAL
+    /// — the layout its render pass declares as the initial one — so every
+    /// descriptor's promise holds at any submit boundary.
+    void primeOffscreenTargets() {
+        if (primedGeneration == graph.runtimeGeneration)
+            return;
+        primedGeneration = graph.runtimeGeneration;
+        for (const render::OffscreenTarget& target : graph.offscreenTargets) {
+            if (target.image == VK_NULL_HANDLE)
+                continue;
+            uploads.submitImmediate(context, [&target](VkCommandBuffer cmd) {
+                VkImageMemoryBarrier barrier{};
+                barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+                barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                barrier.image = target.image;
+                barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                barrier.subresourceRange.levelCount = 1;
+                barrier.subresourceRange.layerCount = 1;
+                barrier.srcAccessMask = 0;
+                barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0,
+                                     nullptr, 1, &barrier);
+            });
+        }
+    }
 
     /// Shared tail of both drawMesh overloads: binds the mesh pipeline, the
     /// camera set (0) + the material set (1, with its dynamic params
@@ -276,6 +330,10 @@ CommandBuffer* Renderer::beginFrame() {
         return nullptr;
     }
 
+    // Fresh offscreen targets (a rebuild just swapped them) are pre-
+    // transitioned before anything can sample them outside our submissions.
+    impl.primeOffscreenTargets();
+
     VkDevice device = impl.context.device;
     const uint32_t frame = impl.frameIndex;
     VkFence fence = impl.frames.inFlight[frame];
@@ -316,9 +374,18 @@ CommandBuffer* Renderer::beginFrame() {
     // target — either the acquired swapchain image or an offscreen target.
     impl.activeExtent = impl.graph.beginFirstPass(commandBuffer, imageIndex);
 
-    // Feed the mesh pipeline's camera UBO for this frame in flight (aspect
-    // from the open scene pass's target extent).
-    impl.resources.updateCameraUbo(impl.context, impl.activeExtent, impl.frameIndex);
+    // Feed the mesh pipelines' camera UBO slices for this frame in flight —
+    // one slice per (view, frame); each view's aspect comes from its own
+    // scene-pass target extent (ED-8.1).
+    impl.resources.updateCameraUbo(impl.context,
+                                   {impl.graph.extentForView(render::kGameView,
+                                                             impl.activeExtent),
+                                    impl.graph.extentForView(render::kEditorView,
+                                                             impl.activeExtent)},
+                                   impl.frameIndex);
+    // Each frame's draw list is rebuilt from scratch (a skipped beginFrame
+    // below must not leak draws into the next successful frame).
+    impl.frameDraws.clear();
 
     impl.currentImageIndex = imageIndex;
     impl.activeCommandBuffer = CommandBuffer(commandBuffer);
@@ -353,12 +420,36 @@ void Renderer::endFrame() {
     impl.graph.endFirstPass(commandBuffer);
 
     // Execute the remaining passes in order: post passes draw a fullscreen
-    // triangle sampling their input target; scene passes only clear their
-    // target (the application geometry was recorded into the first pass).
+    // triangle sampling their input target; scene passes replay this frame's
+    // recorded mesh draws with THEIR view's camera UBO slice (ED-8.1 — the
+    // same geometry rendered from the second camera into the second target).
     // The last pass targets the swapchain (presented by the submit below).
     for (size_t index = 1; index < impl.graph.passCount() && index < impl.graph.runtimeCount();
          ++index) {
         impl.graph.beginPass(commandBuffer, index, impl.currentImageIndex);
+
+        // ED-8.1: a later scene pass re-renders the application geometry
+        // bound to its own view's camera set (the pass's descriptor sets
+        // already point at the view's UBO slice range).
+        const render::PassRuntime& runtime = impl.graph.runtime(index);
+        if (!runtime.isPost && runtime.meshPipeline.handle != VK_NULL_HANDLE) {
+            const VkDescriptorSet cameraSet = runtime.meshCameraSets[frame];
+            for (const Impl::PendingDraw& draw : impl.frameDraws) {
+                const render::MeshBuffers* buffers = impl.resources.findMesh(draw.meshId);
+                if (buffers == nullptr)
+                    continue; // destroyed mid-frame (deferred-delete boundary ordering)
+                VkDescriptorSet materialSet = impl.resources.defaultMaterialSet;
+                if (draw.materialId != 0) {
+                    const render::MaterialGpu* materialGpu =
+                        impl.resources.findMaterial(draw.materialId);
+                    if (materialGpu == nullptr)
+                        continue;
+                    materialSet = materialGpu->set;
+                }
+                Impl::recordMeshDraw(commandBuffer, runtime, cameraSet, materialSet,
+                                     draw.paramsOffset, draw.model, *buffers);
+            }
+        }
 
         // Game UI overlay: draw before ImGui so the editor sits above it.
         if (impl.graph.isFinalPass(index) && UIRenderer::get().initialized()) {
@@ -379,6 +470,7 @@ void Renderer::endFrame() {
     // The overlay pass may LOAD (instead of clear) from the next frame on.
     impl.graph.onFrameRecorded();
     impl.pendingImGuiDrawData = nullptr;
+    impl.frameDraws.clear();
 
     VLK_VK_CHECK(vkEndCommandBuffer(commandBuffer));
 
@@ -476,7 +568,19 @@ void Renderer::setCamera(const CameraNode* camera) {
         VLK_LOG_WARN("Renderer::setCamera called before init; ignoring");
         return;
     }
+    // ED-8.1: setCamera binds the GAME view (the Game window's view — and
+    // the editor preview's while the default single-view pipeline runs).
     impl_->resources.setCamera(camera);
+}
+
+void Renderer::setEditorCamera(const CameraNode* camera) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::setEditorCamera called before init; ignoring");
+        return;
+    }
+    // ED-8.1: binds the EDITOR view (rendered by a scene pass declaring
+    // "view": "editor" — the editor preview's independent camera).
+    impl_->resources.setEditorCamera(camera);
 }
 
 // Shared tail of both drawMesh overloads: binds the mesh pipeline, the
@@ -544,6 +648,10 @@ void Renderer::drawMesh(CommandBuffer* cmd, const GpuMesh& mesh, const glm::mat4
     const VkDescriptorSet cameraSet = runtime.meshCameraSets[impl.frameIndex];
     Impl::recordMeshDraw(commandBuffer, runtime, cameraSet, impl.resources.defaultMaterialSet,
                          paramsOffset, model, *buffers);
+
+    // ED-8.1: remembered for the replay into further scene passes (each
+    // renders the same geometry with its own view's camera UBO slice).
+    impl.frameDraws.push_back({mesh.id_, 0, paramsOffset, model});
 }
 
 void Renderer::drawMesh(CommandBuffer* cmd, const GpuMesh& mesh, const glm::mat4& model,
@@ -586,6 +694,9 @@ void Renderer::drawMesh(CommandBuffer* cmd, const GpuMesh& mesh, const glm::mat4
     const VkDescriptorSet cameraSet = runtime.meshCameraSets[impl.frameIndex];
     Impl::recordMeshDraw(commandBuffer, runtime, cameraSet, materialGpu->set,
                          /*paramsOffset=*/0, model, *buffers);
+
+    // ED-8.1: remembered for the replay into further scene passes.
+    impl.frameDraws.push_back({mesh.id_, material.id_, 0, model});
 }
 
 // -- Mesh storage ----------------------------------------------------------------
@@ -810,7 +921,29 @@ bool Renderer::getTextureView(std::string_view assetPath, OffscreenViewInfo& out
 }
 
 const CameraNode* Renderer::activeCamera() const {
-    return impl_ != nullptr ? impl_->resources.boundCamera() : nullptr;
+    if (impl_ == nullptr)
+        return nullptr;
+    // ED-8.1: the PREVIEW-facing camera — the editor view's when the
+    // pipeline renders one (the preview's own camera), else the game view's
+    // (the default single-view pipeline's only view, which the preview
+    // shows). The editor's gizmo/pick/fly paths all read this.
+    const uint32_t previewView =
+        impl_->graph.hasEditorView() ? render::kEditorView : render::kGameView;
+    return impl_->resources.boundCamera(previewView);
+}
+
+bool Renderer::viewCamera(std::string_view view, const CameraNode*& out) const {
+    out = nullptr;
+    if (impl_ == nullptr)
+        return false;
+    // Mirrors the pass graph's view-name mapping ("game" default/"editor").
+    const uint32_t viewIndex = view == "editor" ? render::kEditorView
+                              : view == "game"  ? render::kGameView
+                                                : UINT32_MAX;
+    if (viewIndex == UINT32_MAX)
+        return false;
+    out = impl_->resources.boundCamera(viewIndex);
+    return true;
 }
 
 void Renderer::setOverlayFinalPass(bool overlay) {

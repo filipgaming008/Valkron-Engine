@@ -39,14 +39,14 @@ std::filesystem::path resolveTexturePath(std::string_view path) {
 
 // -- Camera UBO ----------------------------------------------------------------
 
-/// One persistently mapped UBO with a slice per frame in flight; the facade's
-/// beginFrame() rewrites the active slice from the camera and flushes it for
-/// the GPU.
+/// One persistently mapped UBO with a slice per (view, frame in flight); the
+/// facade's beginFrame() rewrites the active slices from the per-view bound
+/// cameras and flushes them for the GPU.
 void ResourceRegistry::createCameraUbo(const RenderDevice& context) {
     VLK_VERIFY(cameraUboBuffer == VK_NULL_HANDLE, "Camera UBO already created");
 
     const VkDeviceSize size = static_cast<VkDeviceSize>(sizeof(CameraUbo)) *
-                              MAX_FRAMES_IN_FLIGHT;
+                              MAX_FRAMES_IN_FLIGHT * kViewCount;
     VkBufferCreateInfo bufferInfo{};
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bufferInfo.size = size;
@@ -72,28 +72,39 @@ void ResourceRegistry::destroyCameraUbo(const RenderDevice& context) {
     }
 }
 
-void ResourceRegistry::updateCameraUbo(const RenderDevice& context, VkExtent2D extent,
+void ResourceRegistry::updateCameraUbo(const RenderDevice& context,
+                                       const std::array<VkExtent2D, kViewCount>& extents,
                                        uint32_t frameIndex) {
-    CameraUbo data{};
-    if (cameraNode_ != nullptr) {
-        data.view = cameraNode_->view();
-        const float aspect = extent.height > 0
-            ? static_cast<float>(extent.width) / static_cast<float>(extent.height)
-            : 1.0f;
-        data.proj = cameraNode_->projection(aspect);
-    } else {
-        data.view = glm::mat4(1.0f);
-        data.proj = glm::mat4(1.0f);
-        if (!warnedNoCamera_) {
-            VLK_LOG_WARN("Renderer: no camera set (setCamera); meshes draw with an identity "
-                         "view/projection");
-            warnedNoCamera_ = true;
+    for (uint32_t view = 0; view < kViewCount; ++view) {
+        CameraUbo data{};
+        if (cameraNodes_[view] != nullptr) {
+            data.view = cameraNodes_[view]->view();
+            const VkExtent2D extent = extents[view];
+            const float aspect = extent.height > 0
+                ? static_cast<float>(extent.width) / static_cast<float>(extent.height)
+                : 1.0f;
+            data.proj = cameraNodes_[view]->projection(aspect);
+        } else {
+            data.view = glm::mat4(1.0f);
+            data.proj = glm::mat4(1.0f);
+            if (!warnedNoCamera_[view]) {
+                // Only warn for the views a scene pass actually renders; an
+                // unbound editor view without an editor pass is not an error.
+                if (view == kGameView || cameraNodes_[kGameView] != cameraNodes_[kEditorView])
+                    VLK_LOG_WARN("Renderer: no camera set for the {} view ({}); meshes draw "
+                                 "with an identity view/projection",
+                                 view == kGameView ? "game" : "editor",
+                                 view == kGameView ? "setCamera" : "setEditorCamera");
+                warnedNoCamera_[view] = true;
+            }
         }
-    }
 
-    const VkDeviceSize offset = static_cast<VkDeviceSize>(frameIndex) * sizeof(CameraUbo);
-    std::memcpy(static_cast<std::uint8_t*>(cameraUboMapped) + offset, &data, sizeof(CameraUbo));
-    vmaFlushAllocation(context.allocator, cameraUboAllocation, offset, sizeof(CameraUbo));
+        const VkDeviceSize offset = static_cast<VkDeviceSize>(view * MAX_FRAMES_IN_FLIGHT +
+                                                              frameIndex) * sizeof(CameraUbo);
+        std::memcpy(static_cast<std::uint8_t*>(cameraUboMapped) + offset, &data,
+                    sizeof(CameraUbo));
+        vmaFlushAllocation(context.allocator, cameraUboAllocation, offset, sizeof(CameraUbo));
+    }
 }
 
 // -- Lifecycle ------------------------------------------------------------------

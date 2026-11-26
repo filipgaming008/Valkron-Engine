@@ -2,8 +2,18 @@
   "pipeline": {
     "passes": [
       {
-        "name": "scene",
+        "name": "game",
         "kind": "scene",
+        "view": "game",
+        "target": "game_color",
+        "clear": [0.08, 0.09, 0.12, 1.0],
+        "vertexShader": "shaders/triangle.vert",
+        "fragmentShader": "shaders/triangle.frag"
+      },
+      {
+        "name": "editor",
+        "kind": "scene",
+        "view": "editor",
         "target": "scene_color",
         "clear": [0.08, 0.09, 0.12, 1.0],
         "vertexShader": "shaders/triangle.vert",

@@ -85,11 +85,20 @@ public:
     /// scaled to the current framebuffer aspect ratio. Pass 3 positions in NDC.
     void drawDemoTriangle(CommandBuffer* cmd, const float positions[3][4], ClearColor triangleColor);
 
-    /// Sets the camera node whose view/projection feed the scene pass's
-    /// camera UBO (aspect comes from the scene pass target's extent).
-    /// Pass nullptr to draw meshes with an identity view/projection
+    /// Sets the camera node whose view/projection feed the GAME view's camera
+    /// UBO (aspect comes from the game view's scene-pass target extent).
+    /// ED-8.1: the game view is what the Game window shows — and, while the
+    /// default single-view pipeline is active, also what the editor preview
+    /// renders. Pass nullptr to draw meshes with an identity view/projection
     /// (a warning is logged once). The pointer must stay valid.
     void setCamera(const CameraNode* camera);
+
+    /// ED-8.1: sets the camera node feeding the EDITOR view's camera UBO —
+    /// the view rendered by a scene pass declaring "view": "editor" (the
+    /// editor preview's view when the pipeline separates the two). Bound
+    /// separately from the game view so the editor viewport stays independent
+    /// while a play session runs. No effect until such a pass exists.
+    void setEditorCamera(const CameraNode* camera);
 
     /// Renders one indexed mesh with a per-object model matrix. Legacy
     /// overload: the tint maps onto the internal default material (1x1 white
@@ -181,11 +190,20 @@ public:
     /// False when the asset cannot be loaded.
     bool getTextureView(std::string_view assetPath, OffscreenViewInfo& out) const;
 
-    /// The camera node currently bound for the scene pass's camera UBO (the
-    /// last pointer handed to setCamera()), or nullptr before the first bind.
-    /// The editor reads this to remember/restore the application's camera
-    /// around its own fly camera, and to build gizmo matrices from it.
+    /// The camera node bound to the view the editor preview renders (ED-8.1):
+    /// the EDITOR view's camera when the pipeline declares an editor-view
+    /// scene pass, else the GAME view's camera (the default single-view
+    /// pipeline's only view). Null before the first bind. The editor reads
+    /// this to remember/restore the application's camera around its own fly
+    /// camera, and to build gizmo/pick matrices from the camera that renders
+    /// the preview it draws over.
     const CameraNode* activeCamera() const;
+
+    /// ED-8.1: the camera bound to the NAMED view ("game" or "editor"),
+    /// whatever pipeline is active — the editor's dangling-camera repair
+    /// walks both views (a dead scene camera can dangle in either). Null
+    /// before the first bind; false with an unknown view name.
+    bool viewCamera(std::string_view view, const CameraNode*& out) const;
 
     /// Switches the final swapchain pass between clear-on-begin (default) and
     /// overlay mode: loadOp LOAD + initialLayout PRESENT_SRC so content drawn

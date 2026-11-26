@@ -8,6 +8,7 @@
 #include <GLFW/glfw3.h>
 
 #include <atomic>
+#include <cstdlib>
 
 namespace vlk {
 
@@ -45,6 +46,24 @@ bool Window::initPlatformGLFW() {
     if (platformInitialized())
         return true;
     glfwSetErrorCallback(glfwErrorCallback);
+
+    // Prefer X11 (XWayland on Wayland desktops): the vendored ImGui GLFW
+    // backend disables OS viewports under native Wayland, which would keep
+    // the editor's Game window from popping out (ED-8). Two-pass init: if
+    // X11 is unavailable (no XWayland), retry with the default platform
+    // selection. VALKRON_WAYLAND=1 opts out and pins native Wayland.
+    const bool preferWayland = std::getenv("VALKRON_WAYLAND") != nullptr;
+    if (!preferWayland) {
+        glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
+        if (glfwInit()) {
+            platformInitialized() = true;
+            VLK_LOG_INFO("Window: GLFW {} initialized (X11/XWayland preferred "
+                         "for editor viewport pop-out)", glfwGetVersionString());
+            return true;
+        }
+        // X11 unavailable — reset to GLFW's default platform choice.
+        glfwInitHint(GLFW_PLATFORM, GLFW_ANY_PLATFORM);
+    }
     if (!glfwInit()) {
         VLK_LOG_ERROR("Window: glfwInit failed");
         return false;

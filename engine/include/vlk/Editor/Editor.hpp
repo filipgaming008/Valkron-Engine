@@ -430,6 +430,24 @@ private:
     /// update, viewport picking, gizmo, selection summary. Only called while
     /// the Viewport's Scene tab is selected (the scene-input gate).
     void drawViewportSceneContent();
+    /// ED-8.2: the popped-out Game window (a real OS window via ImGui
+    /// multi-viewport while the viewport flags are on): letterboxed
+    /// "game_color" view (the game camera's render), captioned with the
+    /// camera it shows. Visible while a play session runs; closed on Stop
+    /// (or by the user — reopened on the next Play). Wayland fallback: an
+    /// in-editor panel docked beside the Viewport (see drawGameWindow).
+    void drawGameWindow();
+    /// ED-8.2: the Game window/panel's shared content (caption + the
+    /// letterboxed game_color view).
+    void drawGameWindowContent();
+    /// ED-8.1: binds this frame's cameras — the preview camera to the
+    /// editor view (setEditorCamera) and the session camera to the game view
+    /// (setCamera: the scene camera while playing/paused, falling back to the
+    /// editor camera when no scene camera exists; the same active camera as
+    /// the preview while stopped). With the default single-view pipeline
+    /// there is no separate editor view: the preview IS the game view, so
+    /// only setCamera(previewCamera) runs.
+    void bindCameras(CameraNode* previewCamera, CameraNode* sceneCamera);
     void drawStatsPanel();
     void requestNewScene();
     void saveCurrentScene();

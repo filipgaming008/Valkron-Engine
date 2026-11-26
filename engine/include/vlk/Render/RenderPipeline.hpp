@@ -32,6 +32,11 @@ struct VLK_API RenderPassDesc {
     std::string target = "swapchain";      // "swapchain" | offscreen target name
     uint32_t targetWidth = 0;              // offscreen size (0x0 = swapchain extent)
     uint32_t targetHeight = 0;
+    /// ED-8.1: which named camera view a scene pass renders ("game" — the
+    /// default — or "editor"). Each view owns a camera UBO slice + descriptor
+    /// set + bound CameraNode: setCamera() binds the game view,
+    /// setEditorCamera() the editor view. Post passes ignore this field.
+    std::string view = "game";             // scene passes: "game" | "editor"
     ClearColor clearColor;                 // scene passes
     std::string vertexShader = "shaders/triangle.vert";   // .vert/.frag stems;
     std::string fragmentShader = "shaders/triangle.frag"; // ".spv" appended by the loader
@@ -46,6 +51,7 @@ struct VLK_API RenderPassDesc {
         s.field("target", target);
         s.field("targetWidth", targetWidth);
         s.field("targetHeight", targetHeight);
+        s.field("view", view);
         if (s.isSaving() || !(s.raw().isObject() && s.raw().find("clearColor")))
             s.field("clear", clearColor);
         else

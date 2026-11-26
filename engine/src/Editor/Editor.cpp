@@ -14,6 +14,7 @@
 #include "vlk/Render/Camera.hpp"
 #include "vlk/Render/MeshLoader.hpp"
 #include "vlk/Render/MeshNode.hpp"
+#include "vlk/Render/RenderPipeline.hpp"
 #include "vlk/Render/Renderer.hpp"
 #include "vlk/Scene/SceneManager.hpp"
 #include "vlk/Serialize/JsonSerializer.hpp"
@@ -76,6 +77,36 @@ constexpr const char* kNodePayloadType = "VLK_NODE_PTR";
 /// Offscreen target the scene pass renders into (the sample app's render
 /// pipeline manifest); displayed as the Viewport panel's camera preview.
 constexpr const char* kSceneColorTarget = "scene_color";
+
+/// ED-8: offscreen target of the GAME view (the second scene pass in the
+/// sample manifest) — displayed by the popped-out Game window while a play
+/// session runs.
+constexpr const char* kGameColorTarget = "game_color";
+
+/// ED-8.1: true when the active pipeline renders a separate EDITOR view (a
+/// scene pass declaring "view": "editor") — the preview then shows that
+/// view, and the game view gets its own camera binding. With the default
+/// single-view pipeline the preview IS the game view.
+bool pipelineHasEditorView(const Renderer& renderer) {
+    for (const RenderPassDesc& desc : renderer.pipeline().passes()) {
+        if (desc.kind == "scene" && desc.view == "editor")
+            return true;
+    }
+    return false;
+}
+
+/// Letterboxes `aspect` inside `avail` (the ED-4 preview math, shared by the
+/// Viewport preview and the ED-8 Game window).
+ImVec2 letterboxSize(ImVec2 avail, float aspect) {
+    ImVec2 size = avail;
+    if (aspect > 0.0f && avail.x > 0.0f && avail.y > 0.0f) {
+        if (avail.x / avail.y > aspect)
+            size.x = avail.y * aspect;
+        else
+            size.y = avail.x / aspect;
+    }
+    return size;
+}
 
 /// Undo/redo history cap (entries).
 constexpr size_t kHistoryLimit = 64;
@@ -434,6 +465,56 @@ struct Editor::Impl {
     ImVec2 imageSize{0.0f, 0.0f};
     bool imageHovered = false;
 
+    // -- Game window (ED-8.2) ---------------------------------------------------
+    /// ImGui texture wrapping the GAME view target's color view ("game_color")
+    /// — same wrap/epoch-cache pattern as the viewport preview above.
+    ViewportPreview game;
+    /// The user closed the Game window mid-session (X / middle-click):
+    /// stays closed until the next Play from Stopped.
+    bool gameWindowHidden = false;
+    /// Open/close edge tracking for the lifecycle logs.
+    bool gameWindowWasOpen = false;
+    /// First-open placement done (the window is positioned OUTSIDE the main
+    /// window bounds once; afterwards ImGui remembers the user's move/resize).
+    bool gameWindowPositioned = false;
+    /// Fallback-path state (Wayland): the reason was logged once; the Viewport's
+    /// dock node was split once to host the Game panel beside it.
+    bool gameFallbackLogged = false;
+    bool gameDockSplitDone = false;
+    /// The camera the game view showed last frame (bindCameras) — the Game
+    /// window caption + camlog hook read it.
+    const CameraNode* gameWindowCamera = nullptr;
+
+    // -- Deferred ImGui descriptor-set frees (ED-8 resize race) -------------------
+    /// Re-wrapped descriptor sets (viewport preview / Game window / texture
+    /// preview) are NOT freed immediately: with multi-viewport the ImGui draw
+    /// data referencing them lives in the main command buffer AND in the
+    /// secondary viewports' backend-managed command buffers (a swapchain-
+    /// deep ring — unthrottled runs keep several in flight). Freeing a set
+    /// whose memory the pool can hand out again while those still execute is
+    /// a silent GPU fault (no validation output; caught by resizing during
+    /// play). Freed 8 editor frames after replacement.
+    struct PendingSetFree {
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint64_t dueFrame = 0;
+    };
+    uint64_t editorFrame = 0;
+    std::vector<PendingSetFree> pendingSetFrees;
+    /// Queues a replaced descriptor set for free (8 frames out).
+    void freeTextureSetSoon(VkDescriptorSet set) {
+        if (set != VK_NULL_HANDLE)
+            pendingSetFrees.push_back({set, editorFrame + 8});
+    }
+    /// Frees the sets whose deferral has elapsed (top of Editor::render).
+    void applyPendingSetFrees() {
+        for (size_t index = pendingSetFrees.size(); index-- > 0;) {
+            if (pendingSetFrees[index].dueFrame > editorFrame)
+                continue;
+            ImGui_ImplVulkan_RemoveTexture(pendingSetFrees[index].set);
+            pendingSetFrees.erase(pendingSetFrees.begin() + static_cast<long>(index));
+        }
+    }
+
     // -- Gizmos ---------------------------------------------------------------------
     ImGuizmo::OPERATION gizmoOperation = ImGuizmo::TRANSLATE;
     bool gizmoSnap = false;
@@ -469,9 +550,9 @@ struct Editor::Impl {
 
     // -- Play/stop debug hook (ED-2 verification; inert without the env var) ---
     struct PlayDebugStep {
-        enum class Kind { Wait, Play, Pause, Stop, Position, Fly, Quit };
+        enum class Kind { Wait, Play, Pause, Stop, Position, Fly, CamLog, Quit };
         Kind kind = Kind::Wait;
-        uint64_t frames = 0; // Wait: frames to hold; Fly: hold duration
+        uint64_t frames = 0; // Wait: frames to hold; Fly: hold duration; CamLog: log duration
         std::string node;    // Position: node name (recursive lookup)
     };
     uint64_t playDebugFrame = 0;
@@ -481,6 +562,9 @@ struct Editor::Impl {
     /// Frames of synthetic fly input left (the flyw:N step; counts down each
     /// frame, the last one releases the held controls).
     int64_t flyInjectLeft = 0;
+    /// Frames of per-frame camera-binding logs left (the camlog:N step; each
+    /// bindCameras() call logs both view bindings and counts down).
+    uint64_t camLogFrames = 0;
     std::vector<PlayDebugStep> playDebugSteps;
 
     // -- Undo/redo ------------------------------------------------------------------
@@ -1078,6 +1162,14 @@ bool Editor::init(Window& window, Renderer& renderer) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    // ED-8.2: multi-viewport — ImGui windows positioned outside the main
+    // window's bounds materialize as real OS windows (the Game window pops
+    // out on Play). The vendored 1.93.1 GLFW backend registers the platform
+    // hooks + VkSurface factory automatically for Vulkan clients (X11;
+    // Wayland is excluded by the backend itself), and the Vulkan backend
+    // creates + owns per-viewport swapchains/render passes from the
+    // handshake below (PipelineInfoForViewports left default).
+    io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
     ImGui::StyleColorsDark();
 
     Renderer::ImGuiBackendInfo backend;
@@ -1147,6 +1239,15 @@ void Editor::shutdown() {
     impl.closePromptTitle.clear();
     impl.playDebugSteps.clear();
     impl.playDebugCursor = 0;
+    impl.camLogFrames = 0;
+    impl.gameWindowHidden = false;
+    impl.gameWindowWasOpen = false;
+    impl.gameWindowPositioned = false;
+    impl.gameFallbackLogged = false;
+    impl.gameDockSplitDone = false;
+    impl.gameWindowCamera = nullptr;
+    impl.pendingSetFrees.clear();
+    impl.editorFrame = 0;
     impl.tabDebugSteps.clear();
     impl.tabDebugCursor = 0;
     // ED-4: script tabs + browser + preview popups hold no GPU state of
@@ -1182,11 +1283,19 @@ void Editor::shutdown() {
     if (impl.renderer)
         impl.renderer->waitIdle();
 
-    // The preview descriptor sets go back to ImGui's own pool before the
-    // backend tears them down (viewport preview + texture preview).
+    // The deferred re-wrap frees (ED-8) are idle-safe now: drain them, then
+    // the cached sets (viewport preview + Game window + texture preview) go
+    // back to ImGui's own pool before the backend tears them down.
+    for (const auto& pending : impl.pendingSetFrees)
+        ImGui_ImplVulkan_RemoveTexture(pending.set);
+    impl.pendingSetFrees.clear();
     if (impl.preview.set != VK_NULL_HANDLE) {
         ImGui_ImplVulkan_RemoveTexture(impl.preview.set);
         impl.preview = {};
+    }
+    if (impl.game.set != VK_NULL_HANDLE) {
+        ImGui_ImplVulkan_RemoveTexture(impl.game.set);
+        impl.game = {};
     }
     if (impl.texturePreview.set != VK_NULL_HANDLE) {
         ImGui_ImplVulkan_RemoveTexture(impl.texturePreview.set);
@@ -1302,6 +1411,9 @@ void Editor::play() {
                      syncedBodies);
 
     impl.playState = PlayState::Playing;
+    // ED-8.2: a NEW session reopens the Game window (a mid-session manual
+    // close does not stick across sessions; position/docking are remembered).
+    impl.gameWindowHidden = false;
     VLK_LOG_INFO("Editor: play started — scene tab {} ('{}') captured into the pre-play "
                  "snapshot (root type '{}')",
                  SceneManager::get().activeIndex(), scene->name(), rootType);
@@ -1521,22 +1633,38 @@ void Editor::applyPendingNodeDestruction() {
     rebindDanglingCamera();
 }
 
-/// Re-binds the renderer's camera when the node it points at died with a
-/// tab switch/close, a stop restore or a scene change: the renderer keeps a
-/// raw camera pointer and DEREFERENCES it in beginFrame (camera UBO upload),
-/// which runs before the app's next per-frame re-bind.
+/// Re-binds the renderer's cameras when a view points at a node that died
+/// with a tab switch/close, a stop restore or a scene change: the renderer
+/// keeps raw camera pointers and DEREFERENCES them in beginFrame (camera UBO
+/// upload), which runs before the app's next per-frame re-bind. ED-8.1: BOTH
+/// views are checked (a dead scene camera can dangle in either — the game
+/// view binds it during play while the editor view holds the editor camera).
 void Editor::rebindDanglingCamera() {
     Impl& impl = *impl_;
     if (!impl.renderer || !impl.sceneRoot)
         return;
-    const CameraNode* bound = impl.renderer->activeCamera();
-    if (bound == nullptr || bound == impl.editorCamera.get())
-        return;
-    // The bound camera node died with a tab switch/close, a stop restore or
-    // a scene change: the renderer dereferences it in beginFrame (before the
-    // app's next per-frame re-bind), so re-bind within the live tree now.
-    if (!isNodeInTree(impl.sceneRoot, bound))
-        impl.renderer->setCamera(findCamera(impl.sceneRoot));
+    // Any live camera works as the repair target (the next frame's
+    // bindCameras applies the fine-grained routing): the scene tree's
+    // camera, else the editor-owned one.
+    CameraNode* camera = findCamera(impl.sceneRoot);
+    if (camera == nullptr) {
+        if (impl.editorCamera == nullptr)
+            impl.editorCamera = std::make_unique<CameraNode>("editor-camera");
+        camera = impl.editorCamera.get();
+    }
+    for (const std::string_view view : {"game", "editor"}) {
+        const CameraNode* bound = nullptr;
+        if (!impl.renderer->viewCamera(view, bound) || bound == nullptr ||
+            bound == impl.editorCamera.get())
+            continue; // nothing bound, or the editor camera (never dangles)
+        if (isNodeInTree(impl.sceneRoot, bound))
+            continue;
+        impl.renderer->setCamera(camera);
+        impl.renderer->setEditorCamera(camera);
+        VLK_LOG_WARN("Editor: dangling camera re-bound to '{}' (scene tree lost the old one)",
+                     camera->name());
+        break; // both views were bound to the same node (or the fix covers it)
+    }
 }
 
 /// The Stop half of ED-2: destroys the live (possibly play-edited) scene
@@ -1611,6 +1739,12 @@ void Editor::render(CommandBuffer* cmd) {
     if (!impl.initialized || cmd == nullptr || cmd->native() == nullptr)
         return;
 
+    ++impl.editorFrame;
+    // ED-8: descriptor sets replaced by re-wraps are freed here (deferred
+    // past the ImGui draw data that still referenced them — see
+    // freeTextureSetSoon).
+    impl.applyPendingSetFrees();
+
     // A scene switch or deferred delete may have destroyed the selection.
     if (impl.selected && !isNodeInTree(impl.sceneRoot, impl.selected))
         impl.selected = nullptr;
@@ -1682,12 +1816,25 @@ void Editor::render(CommandBuffer* cmd) {
     drawViewportPanel();
     drawStatsPanel();
     drawBrowserPanel(); // ED-4: bottom-left asset browser
+    drawGameWindow();   // ED-8.2: popped-out Game window while a session runs
 
     ImGui::Render();
 
     // Hand the frame's draw data to the renderer: endFrame() records it into
     // the final swapchain pass, after every pipeline pass has run.
     impl.renderer->renderImGui(ImGui::GetDrawData());
+
+    // ED-8.2: secondary viewports (the popped-out Game window) render through
+    // the backends' platform/renderer hooks — the Vulkan backend acquires,
+    // records, submits and presents each secondary viewport's OWN swapchain
+    // here (fully backend-managed; the renderer's swapchain/present path for
+    // the MAIN window is untouched). Both submissions hit the same graphics
+    // queue and execute in submission order: a Game window frame samples the
+    // previous frame's game_color (one frame of latency, standard pattern).
+    if ((ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
+        ImGui::UpdatePlatformWindows();
+        ImGui::RenderPlatformWindowsDefault();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2919,18 +3066,19 @@ bool Editor::refreshViewportPreview(float outRect[4]) {
     if (!hasTarget) {
         // The target vanished (pipeline change): drop the cached texture.
         if (impl.preview.set != VK_NULL_HANDLE) {
-            ImGui_ImplVulkan_RemoveTexture(impl.preview.set);
+            impl.freeTextureSetSoon(impl.preview.set);
             impl.preview = {};
         }
         return false;
     }
 
     // Re-wrap when the view identity changed (target recreation — the old
-    // VkImageView is gone; a descriptor set pointing at it must be freed).
+    // VkImageView is gone; a descriptor set pointing at it must be freed —
+    // deferred, see freeTextureSetSoon).
     if (impl.preview.set == VK_NULL_HANDLE || impl.preview.imageView != info.imageView ||
         impl.preview.generation != info.generation) {
         if (impl.preview.set != VK_NULL_HANDLE)
-            ImGui_ImplVulkan_RemoveTexture(impl.preview.set);
+            impl.freeTextureSetSoon(impl.preview.set);
         impl.preview.set = ImGui_ImplVulkan_AddTexture(static_cast<VkImageView>(info.imageView),
                                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         impl.preview.imageView = info.imageView;
@@ -2946,14 +3094,10 @@ bool Editor::refreshViewportPreview(float outRect[4]) {
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     const float targetWidth = static_cast<float>(impl.preview.width);
     const float targetHeight = static_cast<float>(impl.preview.height);
-    ImVec2 size = avail;
-    if (targetWidth > 0.0f && targetHeight > 0.0f && avail.x > 0.0f && avail.y > 0.0f) {
-        const float aspect = targetWidth / targetHeight;
-        if (avail.x / avail.y > aspect)
-            size.x = avail.y * aspect;
-        else
-            size.y = avail.x / aspect;
-    }
+    const float aspect = targetWidth > 0.0f && targetHeight > 0.0f
+        ? targetWidth / targetHeight
+        : (impl.imageSize.y > 0.0f ? impl.imageSize.x / impl.imageSize.y : 0.0f);
+    ImVec2 size = letterboxSize(avail, aspect);
     if (size.x < 1.0f || size.y < 1.0f)
         return false;
 
@@ -2974,13 +3118,15 @@ bool Editor::refreshViewportPreview(float outRect[4]) {
     return true;
 }
 
-/// Per-frame fly-camera update + binding (ED-6.5). The fly gesture — RMB
-/// look, WASD+QE move, wheel dolly — is ALWAYS live while the cursor is over
-/// the preview image (the "Fly camera" checkbox is gone) and drives the
-/// ACTIVE camera `target`: the scene's CameraNode when one exists and
-/// playback is off, else the editor-owned standalone camera. The binding
-/// sticks because it happens after the app's own onRender setCamera of the
-/// same frame (the camera UBO is uploaded in the NEXT beginFrame).
+/// Per-frame fly-camera update (ED-6.5). The fly gesture — RMB look,
+/// WASD+QE move, wheel dolly — is ALWAYS live while the cursor is over the
+/// preview image (the "Fly camera" checkbox is gone) and drives the ACTIVE
+/// camera `target`: the scene's CameraNode when one exists and playback is
+/// off, else the editor-owned standalone camera. BINDING is the caller's job
+/// (ED-8.1: the routing in bindCameras() runs right after this and decides
+/// which view gets which camera); the binding sticks because it happens
+/// after the app's own onRender setCamera of the same frame (the camera UBO
+/// is uploaded in the NEXT beginFrame).
 ///
 /// Target switches are seamless: when the editor camera becomes active it
 /// inherits the outgoing active camera's full pose (the preview does not
@@ -3092,8 +3238,6 @@ void Editor::updateFlyCamera(CameraNode* target) {
                          SceneManager::get().activeIndex(), tab->title());
         impl.markActiveTabDirty();
     }
-
-    impl.renderer->setCamera(target);
 }
 
 /// Converts an ImGuizmo-manipulated world matrix back into the node's local
@@ -3528,6 +3672,9 @@ void Editor::resolveViewportPick(const float screenPos[2], bool keepOnMiss) {
 ///     "flyw:N"    hold the fly gesture (RMB + W, cursor over the preview
 ///                 center) for N editor frames — moves the ACTIVE camera
 ///                 (ED-6.5)
+///     "camlog:N"  log both view bindings per frame for N editor frames
+///                 (ED-8: editor view = preview camera, game view = session
+///                 camera)
 ///     "quit"      invoke the editor quit callback (graceful shutdown path)
 /// Example: "wait:120;pos:crate;play;wait:90;pause;stop;quit".
 /// Inert without the env var (sibling of VLK_EDITOR_PICK_DEBUG).
@@ -3574,6 +3721,14 @@ void Editor::updatePlayDebugHook() {
                     step.frames = std::strtoull(std::string(item.substr(5)).c_str(),
                                                 nullptr, 10);
                     impl.playDebugSteps.push_back(std::move(step));
+                } else if (item.rfind("camlog:", 0) == 0) {
+                    // ED-8: log both view bindings per frame for N editor
+                    // frames (the sandbox verification reads these lines).
+                    Impl::PlayDebugStep step;
+                    step.kind = Impl::PlayDebugStep::Kind::CamLog;
+                    step.frames = std::strtoull(std::string(item.substr(7)).c_str(),
+                                                nullptr, 10);
+                    impl.playDebugSteps.push_back(std::move(step));
                 } else {
                     allParsed = false;
                 }
@@ -3582,7 +3737,7 @@ void Editor::updatePlayDebugHook() {
                 VLK_LOG_INFO("Editor: play-debug script armed ({} steps)", impl.playDebugSteps.size());
             } else {
                 VLK_LOG_WARN("Editor: VLK_EDITOR_PLAY_DEBUG='{}' not understood (expected "
-                             "'play'/'pause'/'stop'/'wait:N'/'pos:NAME'/'flyw:N'/'quit', "
+                             "'play'/'pause'/'stop'/'wait:N'/'pos:NAME'/'flyw:N'/'camlog:N'/'quit', "
                              "semicolon-separated)",
                              spec);
                 impl.playDebugSteps.clear();
@@ -3630,6 +3785,12 @@ void Editor::updatePlayDebugHook() {
                              "camera)",
                              step.frames);
                 impl.flyInjectLeft = static_cast<int64_t>(step.frames);
+                break;
+            case Impl::PlayDebugStep::Kind::CamLog:
+                VLK_LOG_INFO("Editor: play-debug -> logging both view bindings for {} "
+                             "frames",
+                             step.frames);
+                impl.camLogFrames = step.frames;
                 break;
             case Impl::PlayDebugStep::Kind::Quit:
                 VLK_LOG_INFO("Editor: play-debug quit");
@@ -4336,9 +4497,9 @@ void Editor::drawTexturePreview() {
 
     if (!ImGui::BeginPopup("Texture Preview")) {
         // Popup closed (or not yet open): the cached descriptor set goes
-        // back to ImGui's pool.
+        // back to ImGui's pool (deferred — see freeTextureSetSoon).
         if (impl.texturePreview.set != VK_NULL_HANDLE) {
-            ImGui_ImplVulkan_RemoveTexture(impl.texturePreview.set);
+            impl.freeTextureSetSoon(impl.texturePreview.set);
             impl.texturePreview.set = VK_NULL_HANDLE;
             impl.texturePreview.imageView = nullptr;
         }
@@ -4354,12 +4515,13 @@ void Editor::drawTexturePreview() {
                     impl.texturePreview.assetPath.c_str());
     } else {
         // Re-wrap when the GPU identity changed (texture created/destroyed —
-        // the epoch from getTextureView, same rule as the viewport preview).
+        // the epoch from getTextureView, same rule as the viewport preview;
+        // the replaced set frees deferred — see freeTextureSetSoon).
         if (impl.texturePreview.set == VK_NULL_HANDLE ||
             impl.texturePreview.imageView != info.imageView ||
             impl.texturePreview.generation != info.generation) {
             if (impl.texturePreview.set != VK_NULL_HANDLE)
-                ImGui_ImplVulkan_RemoveTexture(impl.texturePreview.set);
+                impl.freeTextureSetSoon(impl.texturePreview.set);
             impl.texturePreview.set = ImGui_ImplVulkan_AddTexture(
                 static_cast<VkImageView>(info.imageView),
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -4894,7 +5056,11 @@ void Editor::updateProjectDebugHook() {
 /// camera preview, the camera binding/fly update, viewport picking and the
 /// gizmo. ONLY called while the Scene tab is selected: a script tab's
 /// selection skips this whole scope, which is the scene-input GATE (no
-/// picking, no gizmo drawing, no fly camera while a script is edited).
+/// picking, no gizmo drawing, no fly camera while a script is edited). The
+/// camera BINDING (bindCameras) is the routing source of truth while this
+/// runs; with a script tab selected the bindings stick (and the game view is
+/// re-fed by the app's per-frame setCamera), and a dead camera is repaired at
+/// the frame boundary (rebindDanglingCamera).
 void Editor::drawViewportSceneContent() {
     Impl& impl = *impl_;
 
@@ -4908,32 +5074,23 @@ void Editor::drawViewportSceneContent() {
                             "rendering into an offscreen target).");
     }
 
-    // -- Camera binding (ED-6.5) --------------------------------------------------
-    // The preview renders the scene's CameraNode when one exists (and playback
-    // is off); otherwise the editor-owned camera. useEditorCamera tracks which
-    // one is bound — internal state, derived here every frame. Fly input moves
-    // the bound camera; when the editor camera becomes bound it inherits the
-    // outgoing view's pose (see updateFlyCamera).
-    if (hasPreview) {
-        CameraNode* sceneCamera = findCamera(impl.sceneRoot);
-        const bool editorCameraBound =
-            sceneCamera == nullptr || impl.playState != PlayState::Stopped;
-        if (editorCameraBound) {
-            if (!impl.useEditorCamera)
-                impl.useEditorCamera = true; // becomes bound this frame
-            if (impl.editorCamera == nullptr)
-                impl.editorCamera = std::make_unique<CameraNode>("editor-camera");
-            updateFlyCamera(impl.editorCamera.get());
-        } else {
-            impl.useEditorCamera = false;
-            updateFlyCamera(sceneCamera);
-        }
-    } else if (impl.useEditorCamera) {
-        // No preview (no target): keep the fly camera bound so the gizmo-free
-        // state is still consistent for the next frame.
-        if (impl.editorCamera != nullptr)
-            updateFlyCamera(impl.editorCamera.get());
-    }
+    // -- Camera binding (ED-6.5 preview rule + ED-8.1 game view) ------------------
+    // The PREVIEW renders the scene's CameraNode when one exists and playback
+    // is off; otherwise the editor-owned camera (useEditorCamera tracks which
+    // one — internal state, derived here every frame). Fly input moves the
+    // preview's camera; the ED-8.1 routing (bindCameras) then binds the game
+    // view too (the scene camera during a session — the Game window's view —
+    // falling back to the editor camera when no scene camera exists, and the
+    // same active camera as the preview while stopped).
+    if (impl.editorCamera == nullptr)
+        impl.editorCamera = std::make_unique<CameraNode>("editor-camera");
+    CameraNode* sceneCamera = findCamera(impl.sceneRoot);
+    const bool stopped = impl.playState == PlayState::Stopped;
+    CameraNode* previewCamera =
+        (sceneCamera != nullptr && stopped) ? sceneCamera : impl.editorCamera.get();
+    impl.useEditorCamera = (previewCamera == impl.editorCamera.get());
+    updateFlyCamera(previewCamera);
+    bindCameras(previewCamera, sceneCamera);
 
     // -- Viewport picking + gizmo -----------------------------------------------------
     // Picking runs before the gizmo: the click resolves this frame and the
@@ -4950,6 +5107,214 @@ void Editor::drawViewportSceneContent() {
         ImGui::Indent(6.0f);
         ImGui::Text("Selected: %s (%s)", node->name().c_str(), node->vlkTypeName());
         ImGui::Unindent(6.0f);
+    }
+}
+
+/// ED-8.1: binds this frame's cameras per view. The PREVIEW camera goes to
+/// the editor view (setEditorCamera) when the pipeline separates the views;
+/// the GAME view (setCamera — the Game window's view) gets the scene camera
+/// while a play session runs, the same active camera as the preview while
+/// stopped (ED-6.5 rule), and the editor camera as the no-scene-camera
+/// fallback (the Game window notes the mirror). With the default single-view
+/// pipeline the preview IS the game view: only setCamera(previewCamera)
+/// runs — the pre-ED-8 behavior.
+void Editor::bindCameras(CameraNode* previewCamera, CameraNode* sceneCamera) {
+    Impl& impl = *impl_;
+    if (!impl.renderer || previewCamera == nullptr)
+        return;
+
+    CameraNode* gameCamera = previewCamera;
+    if (impl.playState != PlayState::Stopped && sceneCamera != nullptr)
+        gameCamera = sceneCamera;
+
+    if (pipelineHasEditorView(*impl.renderer)) {
+        impl.renderer->setEditorCamera(previewCamera);
+        impl.renderer->setCamera(gameCamera);
+    } else {
+        impl.renderer->setCamera(previewCamera);
+    }
+    impl.gameWindowCamera = gameCamera;
+
+    // camlog:N play-debug step: log both view bindings per frame (the
+    // sandbox verification reads these lines — editor view on the editor
+    // camera while playing, game view on the scene camera).
+    if (impl.camLogFrames > 0) {
+        --impl.camLogFrames;
+        VLK_LOG_INFO("Editor: camera bindings — editor view <- '{}' (preview), game view <- "
+                     "'{}' ({})",
+                     previewCamera->name(), gameCamera->name(),
+                     pipelineHasEditorView(*impl.renderer) ? "separate views"
+                                                           : "single view (preview = game view)");
+    }
+}
+
+/// ED-8.2: the Game view — shown while a play session runs. Two hosts:
+///  - multi-viewport (X11: the GLFW backend registers the OS-window hooks):
+///    a window positioned OUTSIDE the main window's bounds materializes as a
+///    real OS window on Play and closes on Stop.
+///  - FALLBACK (Wayland: imgui_impl_glfw disables the platform hooks there
+///    and ImGui clears the config flag on the first NewFrame): an in-editor
+///    panel docked beside the Viewport (a one-shot right-side dock split).
+///    Reason logged once. Content is the same: the letterboxed game_color
+///    view (the scene camera's render; mirrors the editor camera without a
+///    scene camera) + caption.
+void Editor::drawGameWindow() {
+    Impl& impl = *impl_;
+    const bool wanted = impl.playState != PlayState::Stopped && !impl.gameWindowHidden;
+    if (!wanted) {
+        if (impl.gameWindowWasOpen) {
+            impl.gameWindowWasOpen = false;
+            VLK_LOG_INFO("Editor: Game window closed (play session over)");
+        }
+        return;
+    }
+
+    // ImGui strips ViewportsEnable itself when the platform backend didn't
+    // register the OS-window hooks (Wayland) — that's the fallback signal.
+    // VLK_EDITOR_GAME_FALLBACK=1 forces the fallback (verification/escape
+    // hatch — also proves the in-editor panel on X11).
+    const bool forceFallback = std::getenv("VLK_EDITOR_GAME_FALLBACK") != nullptr;
+    const ImGuiIO& io = ImGui::GetIO();
+    const bool viewportsUsable =
+        !forceFallback && (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
+
+    if (viewportsUsable) {
+        // -- Popped-out OS window ------------------------------------------------
+        // First open: place the window OUTSIDE the main window's bounds (right
+        // of it), clamped into the containing monitor's work area so a
+        // maximized main window still leaves it visible. Afterwards ImGui
+        // remembers the user's move/resize for the session.
+        if (!impl.gameWindowPositioned) {
+            const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
+            constexpr ImVec2 kDefaultSize{640.0f, 360.0f};
+            ImVec2 pos{mainViewport->Pos.x + mainViewport->Size.x + 16.0f,
+                       mainViewport->Pos.y + 32.0f};
+            const ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
+            const ImGuiPlatformMonitor* monitors = platformIo.Monitors.Data;
+            for (int m = 0; m < platformIo.Monitors.Size; ++m) {
+                const ImGuiPlatformMonitor& monitor = monitors[m];
+                const ImVec2 monitorCenter{monitor.WorkPos.x + monitor.WorkSize.x * 0.5f,
+                                           monitor.WorkPos.y + monitor.WorkSize.y * 0.5f};
+                const bool mainInside =
+                    mainViewport->Pos.x < monitorCenter.x &&
+                    monitorCenter.x < mainViewport->Pos.x + mainViewport->Size.x &&
+                    mainViewport->Pos.y < monitorCenter.y &&
+                    monitorCenter.y < mainViewport->Pos.y + mainViewport->Size.y;
+                if (!mainInside)
+                    continue;
+                if (pos.x + kDefaultSize.x > monitor.WorkPos.x + monitor.WorkSize.x)
+                    pos.x = monitor.WorkPos.x + 16.0f; // main window fills the monitor: flip left
+                pos.y = std::clamp(pos.y, monitor.WorkPos.y + 8.0f,
+                                   monitor.WorkPos.y + monitor.WorkSize.y - kDefaultSize.y - 8.0f);
+                break;
+            }
+            ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
+            ImGui::SetNextWindowSize(kDefaultSize, ImGuiCond_Always);
+            impl.gameWindowPositioned = true;
+        }
+        const bool open = ImGui::Begin("Game", &impl.gameWindowHidden);
+        if (!impl.gameWindowWasOpen) {
+            impl.gameWindowWasOpen = true;
+            VLK_LOG_INFO("Editor: Game window opened as an OS window (play session live — "
+                         "popped out by ImGui multi-viewport)");
+        }
+        if (open)
+            drawGameWindowContent();
+        ImGui::End();
+        return;
+    }
+
+    // -- In-editor fallback panel (Wayland backend gap) -------------------------
+    if (!impl.gameFallbackLogged) {
+        impl.gameFallbackLogged = true;
+        VLK_LOG_WARN("Editor: multi-viewport OS windows unavailable on this platform "
+                     "(imgui_impl_glfw disables them on Wayland) — the Game view falls back "
+                     "to an in-editor panel docked beside the Viewport");
+    }
+    // Dock beside the Viewport: split its dock node once (right side) so both
+    // the editor preview and the game view stay visible at the same time.
+    if (!impl.gameDockSplitDone) {
+        if (const ImGuiWindow* viewportWindow = ImGui::FindWindowByName("Viewport");
+            viewportWindow != nullptr && viewportWindow->DockId != 0) {
+            ImGuiID gameNode = 0;
+            ImGuiID viewportNode = 0;
+            ImGui::DockBuilderSplitNode(viewportWindow->DockId, ImGuiDir_Right, 0.4f, &gameNode,
+                                        &viewportNode);
+            if (gameNode != 0)
+                ImGui::SetNextWindowDockID(gameNode, ImGuiCond_Always);
+            impl.gameDockSplitDone = true;
+        }
+    }
+    ImGui::SetNextWindowSize(ImVec2(480.0f, 300.0f), ImGuiCond_Appearing);
+    if (ImGui::Begin("Game", nullptr, ImGuiWindowFlags_NoCollapse)) {
+        if (!impl.gameWindowWasOpen) {
+            impl.gameWindowWasOpen = true;
+            VLK_LOG_INFO("Editor: Game panel opened (in-editor fallback — docked beside "
+                         "the Viewport)");
+        }
+        drawGameWindowContent();
+    }
+    ImGui::End();
+}
+
+/// The Game window/panel's shared content: the camera caption (the fallback
+/// rule, documented in the window) + the letterboxed game_color view.
+void Editor::drawGameWindowContent() {
+    Impl& impl = *impl_;
+
+    const CameraNode* captionCamera = findCamera(impl.sceneRoot);
+    if (captionCamera == nullptr)
+        ImGui::TextDisabled("No scene camera — mirroring the editor camera");
+    else
+        ImGui::Text("Scene camera: %s", captionCamera->name().c_str());
+    ImGui::Separator();
+
+    // The game_color view, letterboxed inside the remaining content area
+    // (the ED-4 preview pattern: wrap + epoch/generation cache).
+    Renderer::OffscreenViewInfo info;
+    const bool hasTarget = impl.renderer != nullptr &&
+                           impl.renderer->getOffscreenView(kGameColorTarget, info) &&
+                           info.imageView != nullptr;
+    if (!hasTarget) {
+        if (impl.game.set != VK_NULL_HANDLE) {
+            impl.freeTextureSetSoon(impl.game.set);
+            impl.game = {};
+        }
+        ImGui::TextDisabled("No game view: the active pipeline has no '%s' target "
+                            "(add a scene pass with \"view\": \"game\" rendering into "
+                            "game_color).",
+                            kGameColorTarget);
+        return;
+    }
+
+    if (impl.game.set == VK_NULL_HANDLE || impl.game.imageView != info.imageView ||
+        impl.game.generation != info.generation) {
+        if (impl.game.set != VK_NULL_HANDLE)
+            impl.freeTextureSetSoon(impl.game.set);
+        impl.game.set =
+            ImGui_ImplVulkan_AddTexture(static_cast<VkImageView>(info.imageView),
+                                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        impl.game.imageView = info.imageView;
+        impl.game.generation = info.generation;
+        impl.game.width = info.width;
+        impl.game.height = info.height;
+        VLK_LOG_INFO("Editor: Game window bound to '{}' ({}x{}, generation {})",
+                     kGameColorTarget, info.width, info.height, info.generation);
+    }
+
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float aspect =
+        impl.game.height > 0
+            ? static_cast<float>(impl.game.width) / static_cast<float>(impl.game.height)
+            : 16.0f / 9.0f;
+    const ImVec2 size = letterboxSize(avail, aspect);
+    if (size.x >= 1.0f && size.y >= 1.0f) {
+        const float offsetX = std::max(0.0f, (avail.x - size.x) * 0.5f);
+        const float offsetY = std::max(0.0f, (avail.y - size.y) * 0.5f);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offsetX);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + offsetY);
+        ImGui::Image(
+            static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(impl.game.set)), size);
     }
 }
 

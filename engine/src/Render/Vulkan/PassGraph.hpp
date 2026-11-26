@@ -40,11 +40,17 @@ struct PassRuntime {
     render::GraphicsPipeline geometryPipeline;
     // scene: the mesh pipeline (vertex input from render::Vertex, camera
     // UBO at set 0, 80-byte push constants, depth test/write) plus one
-    // camera descriptor set per frame in flight.
+    // camera descriptor set per frame in flight — allocated against the
+    // pass's view slice range of the shared camera UBO (kGameView/
+    // kEditorView, ED-8.1).
     render::GraphicsPipeline meshPipeline;
     VkDescriptorSetLayout meshSetLayout = VK_NULL_HANDLE;
     VkDescriptorPool meshDescriptorPool = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, render::MAX_FRAMES_IN_FLIGHT> meshCameraSets{};
+    /// ED-8.1: which named view this scene pass renders (render::kGameView /
+    /// render::kEditorView) — selects the camera UBO slice range the pass's
+    /// camera descriptor sets point at. 0 for post passes.
+    uint32_t viewIndex = 0;
     // post: fullscreen triangle pipeline plus one descriptor set per
     // input target (combined image sampler); set 0 is bound at draw.
     render::GraphicsPipeline postPipeline;
@@ -211,6 +217,14 @@ struct PassGraph {
     /// True while the pipeline is a single scene pass straight into the
     /// swapchain: the facade records the game UI and editor overlays into it.
     bool isSinglePassPipeline() const { return pipeline.passes().size() == 1; }
+    /// ED-8.1: true when any scene pass declares the "editor" view (the
+    /// pipeline renders the editor preview from its own camera; otherwise the
+    /// preview shows the "game" view).
+    bool hasEditorView() const;
+    /// The render-target extent of the first scene pass declaring `view` —
+    /// the aspect the view's camera UBO uses. `fallback` when no scene pass
+    /// renders that view (an unbound view's UBO is identity anyway).
+    VkExtent2D extentForView(uint32_t view, VkExtent2D fallback) const;
     /// Pass `index` is the final pass (its output is the presented image).
     bool isFinalPass(size_t index) const { return index + 1 == pipeline.passes().size(); }
     size_t passCount() const { return pipeline.passes().size(); }
