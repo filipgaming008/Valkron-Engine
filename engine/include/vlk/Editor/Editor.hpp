@@ -137,6 +137,19 @@ private:
     void drawViewportGizmo();
     void applyManipulatedWorld(TransformNode& node, const glm::mat4& manipulatedWorld);
 
+    // -- Viewport picking (ED-1) -------------------------------------------------
+    /// Per-frame click tracking over the preview image: a left press+release
+    /// inside the image rect without exceeding the drag threshold and without
+    /// an ImGuizmo drag in the gesture resolves a pick (gizmo/hierarchy
+    /// drags are left alone).
+    void updateViewportPicking();
+    /// Maps `screenPos` = {x, y} (window coordinates) through the preview
+    /// letterbox rect to an NDC ray from the active camera and resolves it:
+    /// physics raycast first (hit bodyId -> RigidBodyNode in the tree), then
+    /// CPU triangle picking over MeshNodes. A miss clears the selection
+    /// unless `keepOnMiss` (Shift+click).
+    void resolveViewportPick(const float screenPos[2], bool keepOnMiss);
+
     void drawViewportPanel();
     void drawStatsPanel();
     void requestNewScene();

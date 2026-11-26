@@ -3,11 +3,14 @@
 #include "vlk/Core/Assert.hpp"
 #include "vlk/Core/FileSystem.hpp"
 #include "vlk/Core/Log.hpp"
+#include "vlk/Editor/ViewportPicking.hpp"
 #include "vlk/Node/Node.hpp"
 #include "vlk/Node/NodeTypeRegistry.hpp"
 #include "vlk/Node/TransformNode.hpp"
 #include "vlk/Physics/RigidBodyNode.hpp"
 #include "vlk/Render/Camera.hpp"
+#include "vlk/Render/MeshLoader.hpp"
+#include "vlk/Render/MeshNode.hpp"
 #include "vlk/Render/Renderer.hpp"
 #include "vlk/Scene/SceneManager.hpp"
 #include "vlk/Serialize/JsonSerializer.hpp"
@@ -38,6 +41,7 @@
 #include <filesystem>
 #include <format>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -113,6 +117,93 @@ CameraNode* findCamera(Node* root) {
             return found;
     }
     return nullptr;
+}
+
+// -- Viewport picking (ED-1) ----------------------------------------------------
+
+/// A press that moves further than this between press and release is a drag
+/// (gizmo/fly-camera gesture), not a pick. In pixels.
+constexpr float kPickDragThresholdPx = 6.0f;
+
+/// Fallback picking-ray length when no camera far plane is available.
+constexpr float kPickRayLength = 1000.0f;
+
+/// Depth-first search for the RigidBodyNode owning `bodyId` (physics raycast
+/// hits report Jolt body ids, not nodes).
+RigidBodyNode* findBodyNode(Node* root, PhysicsBodyId bodyId) {
+    if (root == nullptr)
+        return nullptr;
+    for (const auto& child : root->children()) {
+        if (auto* body = dynamic_cast<RigidBodyNode*>(child.get()); body != nullptr &&
+                                                                     body->bodyId() == bodyId)
+            return body;
+        if (auto* found = findBodyNode(child.get(), bodyId))
+            return found;
+    }
+    return nullptr;
+}
+
+/// Closest CPU triangle hit so far (node + world-space position/distance).
+struct MeshPickResult {
+    Node* node = nullptr;
+    glm::vec3 position{0.0f};
+    float distance = 0.0f;
+};
+
+/// Walks `node`'s subtree depth-first and intersects `ray` with every
+/// MeshNode's loaded mesh (Möller–Trumbore over the triangles, ray transformed
+/// into the node's local space). Mesh data is cached by asset path — loaded on
+/// the first pick, load failures cached as empty geometry. Keeps the closest
+/// hit in `best` (compared in world space, so non-uniform scales are fine).
+void pickMeshTriangles(Node* node, const PickRay& ray,
+                       std::unordered_map<std::string, MeshData>& meshCache,
+                       MeshPickResult& best) {
+    if (node == nullptr)
+        return;
+    if (auto* meshNode = dynamic_cast<MeshNode*>(node); meshNode != nullptr &&
+                                                        !meshNode->meshPath.empty()) {
+        const auto [entry, inserted] = meshCache.try_emplace(meshNode->meshPath);
+        if (inserted)
+            entry->second = loadMesh(meshNode->meshPath);
+        const MeshData& data = entry->second;
+        if (!data.vertices.empty() && !data.indices.empty()) {
+            const glm::mat4 world = meshNode->worldMatrix();
+            const glm::mat4 inverse = glm::inverse(world);
+            // Degenerate (zero/inf) scale has no usable inverse — skip.
+            const float determinant = glm::determinant(glm::mat3(inverse));
+            if (std::isfinite(determinant) && std::abs(determinant) > 1e-12f) {
+                // Ray in local space: same parameterization as the world ray
+                // (origin through the point map, direction through the linear
+                // map), so the local hit point maps straight back to world.
+                const PickRay localRay{
+                    glm::vec3(inverse * glm::vec4(ray.origin, 1.0f)),
+                    glm::mat3(inverse) * ray.direction};
+                float nearestLocal = 0.0f;
+                bool hit = false;
+                for (size_t index = 0; index + 2 < data.indices.size(); index += 3) {
+                    const glm::vec3 a = data.vertices[data.indices[index]].position;
+                    const glm::vec3 b = data.vertices[data.indices[index + 1]].position;
+                    const glm::vec3 c = data.vertices[data.indices[index + 2]].position;
+                    float localDistance = 0.0f;
+                    if (viewportRayTriangleHit(localRay, a, b, c, localDistance) &&
+                        (!hit || localDistance < nearestLocal)) {
+                        nearestLocal = localDistance;
+                        hit = true;
+                    }
+                }
+                if (hit) {
+                    const glm::vec3 worldHit = glm::vec3(
+                        world * glm::vec4(localRay.origin + localRay.direction * nearestLocal,
+                                          1.0f));
+                    const float distance = glm::length(worldHit - ray.origin);
+                    if (best.node == nullptr || distance < best.distance)
+                        best = {node, worldHit, distance};
+                }
+            }
+        }
+    }
+    for (const auto& child : node->children())
+        pickMeshTriangles(child.get(), ray, meshCache, best);
 }
 
 // -- Transform edit state (undo/redo) ------------------------------------------
@@ -239,6 +330,34 @@ struct Editor::Impl {
     bool gizmoSnap = false;
     bool gizmoDragging = false; // an ImGuizmo drag is in progress (any frame with a delta)
 
+    // -- Viewport picking (ED-1) -------------------------------------------------------
+    /// Left-press gesture over the preview image: latched on press inside the
+    /// image rect, resolved on release unless an ImGuizmo drag ran during the
+    /// gesture (`pickSuppressByGizmo`) or the pointer moved past the drag
+    /// threshold (a drag, not a click).
+    bool pickPressActive = false;
+    bool pickSuppressByGizmo = false;
+    ImVec2 pickPressPos{0.0f, 0.0f};
+    /// CPU-side mesh data for the triangle-picking fallback, keyed by asset
+    /// path (loaded on the first pick; failures cached as empty geometry).
+    std::unordered_map<std::string, MeshData> pickMeshCache;
+    /// Editor frame counter (drives the VLK_EDITOR_PICK_DEBUG click hook).
+    uint64_t pickDebugFrame = 0;
+    bool pickDebugParsed = false;
+    struct PickDebugClick {
+        float u = 0.5f;     // normalized image coords (0..1, top-left origin)
+        float v = 0.5f;
+        bool shift = false; // holds Shift while clicking (keep-selection path)
+        std::string node;   // "node:" mode: click the node's projected position
+        bool drag = false;  // "drag:" mode: press near the node, move, release
+        float du1 = 0.0f;   // press offset from the node's projected position
+        float dv1 = 0.0f;
+        float du2 = 0.0f;   // release offset (drag target)
+        float dv2 = 0.0f;
+        uint64_t startFrame = 0; // editor frame the click's press fires on
+    };
+    std::vector<PickDebugClick> pickDebugClicks;
+
     // -- Undo/redo ------------------------------------------------------------------
     /// History entries; [0, historyCursor) are undoable, [historyCursor, end)
     /// are redoable. Transform entries store before/after local transforms;
@@ -313,6 +432,15 @@ struct Editor::Impl {
 
     // -- Editor camera (Editor.cpp) ----------------------------------------------
     glm::quat editorCameraRotation() const;
+
+    /// Aspect of the current preview target — the same value the renderer fed
+    /// into the camera UBO for the frame the preview shows (image-rect
+    /// fallback while no target exists).
+    float previewAspect() const {
+        if (preview.height > 0 && preview.width > 0)
+            return static_cast<float>(preview.width) / static_cast<float>(preview.height);
+        return imageSize.y > 0.0f ? imageSize.x / imageSize.y : 1.0f;
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -1548,11 +1676,17 @@ void Editor::drawViewportGizmo() {
     if (!impl.imageHovered && !impl.gizmoDragging)
         return;
 
-    const float aspect = impl.preview.height > 0
-        ? static_cast<float>(impl.preview.width) / static_cast<float>(impl.preview.height)
-        : impl.imageSize.x / impl.imageSize.y;
+    const float aspect = impl.previewAspect();
     const glm::mat4 view = camera->view();
-    const glm::mat4 projection = camera->projection(aspect);
+    glm::mat4 projection = camera->projection(aspect);
+    // ImGuizmo expects an OpenGL-convention projection (NDC y UP): its
+    // worldToPos maps NDC to ImGui's y-down screen space with an internal
+    // `trans.y = 1.f - trans.y` flip. The engine's CameraNode::projection is
+    // pre-flipped for Vulkan (NDC y DOWN, -1 = top row) — feeding it to
+    // ImGuizmo double-flips, so the gizmo lands on the vertically MIRRORED
+    // position inside the image rect and its axes point the wrong way. Undo
+    // the Vulkan flip at this boundary only (rendering keeps it).
+    projection[1][1] *= -1.0f;
 
     ImGuizmo::SetOrthographic(false);
     ImGuizmo::SetDrawlist(); // current window = the Viewport panel
@@ -1597,6 +1731,305 @@ void Editor::drawViewportGizmo() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Panels — viewport picking (ED-1)
+// ---------------------------------------------------------------------------
+
+/// Click-to-select over the preview image. Gesture model: a left press inside
+/// the image rect latches a pending pick; on release inside the rect, with the
+/// pointer still within the drag threshold and no ImGuizmo drag having run
+/// during the gesture, the pick resolves. Everything else (gizmo handles,
+/// camera fly, rubber banding) is left alone.
+///
+/// Verification hook: with `VLK_EDITOR_PICK_DEBUG` set, the editor injects
+/// synthetic clicks so sandbox runs can exercise picking without an input
+/// automation tool. Value: a semicolon-separated click list — each item is
+/// "u,v[,shift]" (normalized preview-image coordinates, 0..1, top-left
+/// origin), "node:NAME[,shift]" (click the node's projected position),
+/// "drag:NAME:du1,dv1:du2,dv2" (gizmo drag from one offset to another), or
+/// "quit" (invoke the editor quit callback). Clicks fire 30 frames apart
+/// starting at editor frame 90; node-mode clicks wait until the target is
+/// projected safely inside the image. Inert without the env var.
+void Editor::updateViewportPicking() {
+    Impl& impl = *impl_;
+    ImGuiIO& io = ImGui::GetIO();
+    ++impl.pickDebugFrame;
+
+    // -- Synthetic click hook (verification only; inert without the env var) ---
+    if (!impl.pickDebugParsed) {
+        impl.pickDebugParsed = true;
+        if (const char* spec = std::getenv("VLK_EDITOR_PICK_DEBUG")) {
+            // See updateViewportPicking() for the grammar.
+            std::string_view rest = spec;
+            bool allParsed = true;
+            while (allParsed && !rest.empty()) {
+                const size_t separator = rest.find(';');
+                const std::string_view item = rest.substr(
+                    0, separator == std::string_view::npos ? rest.size() : separator);
+                rest = separator == std::string_view::npos
+                    ? std::string_view{}
+                    : rest.substr(separator + 1);
+                if (item == "quit") {
+                    // Drive the editor's quit callback (the File -> Quit path)
+                    // — sandbox runs close the app gracefully through it.
+                    impl.pickDebugClicks.push_back({0.5f, 0.5f, false, "quit"});
+                } else if (item.rfind("node:", 0) == 0) {
+                    const size_t shiftSeparator = item.find(',');
+                    const std::string nodeName(item.substr(
+                        5, shiftSeparator == std::string_view::npos ? item.size() - 5
+                                                                    : shiftSeparator - 5));
+                    const int shift = shiftSeparator == std::string_view::npos
+                        ? 0
+                        : (item.substr(shiftSeparator + 1) == "1" ? 1 : 0);
+                    impl.pickDebugClicks.push_back({0.5f, 0.5f, shift != 0, nodeName});
+                } else if (item.rfind("drag:", 0) == 0) {
+                    // drag:NAME:du1,dv1:du2,dv2 — press at the node's projected
+                    // position offset by (du1,dv1) (normalized image units),
+                    // drag to offset (du2,dv2), release.
+                    const std::string rest(item.substr(5));
+                    const size_t colon = rest.find(':');
+                    const std::string nodeName =
+                        colon == std::string::npos ? rest : rest.substr(0, colon);
+                    const std::string offsets =
+                        colon == std::string::npos ? "0,0:0,0" : rest.substr(colon + 1);
+                    float du1 = 0.0f, dv1 = 0.0f, du2 = 0.0f, dv2 = 0.0f;
+                    if (std::sscanf(offsets.c_str(), "%f , %f : %f , %f", &du1, &dv1, &du2,
+                                    &dv2) == 4)
+                        impl.pickDebugClicks.push_back(
+                            {0.5f, 0.5f, false, nodeName, true, du1, dv1, du2, dv2});
+                    else
+                        allParsed = false;
+                } else {
+                    float u = 0.5f, v = 0.5f;
+                    int shift = 0;
+                    if (const int fields = std::sscanf(std::string(item).c_str(), " %f , %f ,%d",
+                                                       &u, &v, &shift);
+                        fields >= 2)
+                        impl.pickDebugClicks.push_back({std::clamp(u, 0.0f, 1.0f),
+                                                        std::clamp(v, 0.0f, 1.0f),
+                                                        shift != 0, {}});
+                    else
+                        allParsed = false;
+                }
+            }
+            if (allParsed && !impl.pickDebugClicks.empty()) {
+                for (size_t index = 0; index < impl.pickDebugClicks.size(); ++index) {
+                    const Impl::PickDebugClick& click = impl.pickDebugClicks[index];
+                    std::string description = click.node == "quit"
+                        ? " (quit action)"
+                        : std::format(" at image ({:.3f}, {:.3f})", click.u, click.v);
+                    if (!click.node.empty() && click.node != "quit")
+                        description = click.drag
+                            ? std::format(" dragging node '{}' from ({:.3f}, {:.3f}) to "
+                                          "({:.3f}, {:.3f})",
+                                          click.node, click.du1, click.dv1, click.du2, click.dv2)
+                            : std::format(" on node '{}'", click.node);
+                    VLK_LOG_INFO("Editor: pick-debug click {} armed{}{}", index, description,
+                                 click.shift ? " +Shift" : "");
+                }
+            } else {
+                VLK_LOG_WARN("Editor: VLK_EDITOR_PICK_DEBUG='{}' not understood "
+                             "(expected 'u,v[,shift]' or 'node:NAME[,shift]', "
+                             "semicolon-separated)",
+                             spec);
+                impl.pickDebugClicks.clear();
+            }
+        }
+    }
+    if (!impl.pickDebugClicks.empty() && impl.imageSize.x > 0.0f && impl.imageSize.y > 0.0f) {
+        constexpr uint64_t kFirstPressFrame = 90; // scene camera + physics settled
+        constexpr uint64_t kSpacing = 30;         // minimum frames between clicks
+        constexpr uint64_t kHoldFrames = 2;       // press .. release (min gesture)
+        const uint64_t frame = impl.pickDebugFrame;
+        for (size_t index = 0; index < impl.pickDebugClicks.size(); ++index) {
+            Impl::PickDebugClick& click = impl.pickDebugClicks[index];
+            // A click starts when its turn comes AND (node mode) its target's
+            // projected position is inside the image (a falling node waits
+            // until it is hoverable).
+            if (click.startFrame == 0) {
+                if (frame < kFirstPressFrame)
+                    continue;
+                // Wait for the previous click to actually START (a node-mode
+                // click may wait arbitrarily long for its target).
+                if (index > 0 && (impl.pickDebugClicks[index - 1].startFrame == 0 ||
+                                  frame < impl.pickDebugClicks[index - 1].startFrame +
+                                  kHoldFrames + kSpacing))
+                    continue;
+                if (click.node == "quit") {
+                    click.startFrame = frame;
+                    VLK_LOG_INFO("Editor: pick-debug quit");
+                    if (impl.quitCallback)
+                        impl.quitCallback();
+                    continue;
+                }
+                if (!click.node.empty()) {
+                    // Project the node's world position with the same view/
+                    // projection the preview was rendered with, then map the
+                    // NDC into the letterbox rect — the click lands exactly
+                    // on the object's projected pixel if (and only if) the
+                    // whole rect -> NDC -> ray round trip is consistent.
+                    Node* target = impl.sceneRoot != nullptr
+                        ? impl.sceneRoot->findChild(click.node, /*recursive=*/true)
+                        : nullptr;
+                    auto* transform = dynamic_cast<TransformNode*>(target);
+                    const CameraNode* camera = impl.useEditorCamera
+                        ? (impl.editorCamera ? impl.editorCamera.get() : nullptr)
+                        : impl.renderer->activeCamera();
+                    if (transform == nullptr || camera == nullptr)
+                        continue; // node/camera not ready yet — try next frame
+                    const glm::vec4 clip = camera->projection(impl.previewAspect()) *
+                                           camera->view() *
+                                           glm::vec4(transform->worldPosition(), 1.0f);
+                    if (clip.w <= 0.0f)
+                        continue; // behind the camera
+                    const glm::vec2 ndc{clip.x / clip.w, clip.y / clip.w};
+                    click.u = (ndc.x + 1.0f) * 0.5f;
+                    click.v = (ndc.y + 1.0f) * 0.5f;
+                    if (click.u < 0.15f || click.u > 0.85f || click.v < 0.15f ||
+                        click.v > 0.85f)
+                        continue; // not safely hoverable yet — wait
+                }
+                click.startFrame = frame;
+            }
+
+            // Injections are consumed by the NEXT frame's NewFrame: button
+            // down for kHoldFrames from the start frame (drag positions
+            // interpolate toward the release offset), then the release.
+            const uint64_t press = click.startFrame;
+            if (frame > press + kHoldFrames)
+                continue;
+            float u = click.u, v = click.v;
+            if (click.drag) {
+                const float t = frame <= press
+                    ? 0.0f
+                    : std::min(1.0f, static_cast<float>(frame - press) /
+                                         static_cast<float>(kHoldFrames - 1));
+                u += click.du1 + (click.du2 - click.du1) * t;
+                v += click.dv1 + (click.dv2 - click.dv1) * t;
+            }
+            const ImVec2 pos{impl.imageMin.x + u * impl.imageSize.x,
+                             impl.imageMin.y + v * impl.imageSize.y};
+            io.AddMousePosEvent(pos.x, pos.y);
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, frame < press + kHoldFrames);
+            // io.KeyShift derives from the ImGuiMod_Shift slot (see
+            // GetMergedModsFromKeys), which the GLFW backend re-asserts from
+            // real hardware state on every key/mouse callback — inject the
+            // mod alias (and the physical key for IsKeyDown consumers).
+            io.AddKeyEvent(ImGuiKey_LeftShift, click.shift);
+            io.AddKeyEvent(ImGuiMod_Shift, click.shift);
+            break;
+        }
+    }
+
+    // -- Click gesture tracking ----------------------------------------------------
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && impl.imageHovered &&
+        !ImGuizmo::IsUsing()) {
+        impl.pickPressActive = true;
+        impl.pickSuppressByGizmo = false;
+        impl.pickPressPos = io.MousePos;
+    }
+    if (!impl.pickPressActive)
+        return;
+
+    // A gizmo drag ran during the gesture: the press landed on a gizmo
+    // handle — that interaction belongs to the manipulation, never a pick.
+    if (ImGuizmo::IsUsing())
+        impl.pickSuppressByGizmo = true;
+
+    const float offsetX = io.MousePos.x - impl.pickPressPos.x;
+    const float offsetY = io.MousePos.y - impl.pickPressPos.y;
+    const bool dragged = offsetX * offsetX + offsetY * offsetY >
+                         kPickDragThresholdPx * kPickDragThresholdPx;
+    if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+        if (!impl.pickSuppressByGizmo && !dragged && impl.imageHovered) {
+            const float clickPos[2] = {io.MousePos.x, io.MousePos.y};
+            resolveViewportPick(clickPos, io.KeyShift);
+        }
+        impl.pickPressActive = false;
+    } else if (dragged) {
+        impl.pickPressActive = false; // became a drag (fly look / gizmo / band)
+    }
+}
+
+/// Resolves a click through the letterbox rect -> NDC -> world ray (the SAME
+/// camera view/projection the preview was rendered with) -> selection. Both
+/// resolution paths run and the CLOSEST hit wins: a mesh without a physics
+/// body can stand in front of (or behind) a body, so a fixed priority would
+/// pick occluded nodes.
+void Editor::resolveViewportPick(const float screenPos[2], bool keepOnMiss) {
+    Impl& impl = *impl_;
+    if (impl.imageSize.x <= 0.0f || impl.imageSize.y <= 0.0f)
+        return;
+    const CameraNode* camera = impl.useEditorCamera
+        ? (impl.editorCamera ? impl.editorCamera.get() : nullptr)
+        : impl.renderer->activeCamera();
+    if (camera == nullptr)
+        return;
+
+    // Window pixels -> preview-image-relative -> the projection's NDC. The
+    // preview renders with the camera's Vulkan-convention projection (NDC
+    // y = -1 at the TOP row), so the vertical mapping is direct.
+    const float u = (screenPos[0] - impl.imageMin.x) / impl.imageSize.x;
+    const float v = (screenPos[1] - impl.imageMin.y) / impl.imageSize.y;
+    const glm::vec2 ndc{u * 2.0f - 1.0f, v * 2.0f - 1.0f};
+    const PickRay ray = viewportRayFromNdc(ndc, camera->view(),
+                                           camera->projection(impl.previewAspect()));
+
+    // 1) Physics raycast: first body along the ray -> the RigidBodyNode in
+    //    the scene tree whose body matches the hit.
+    Node* hitNode = nullptr;
+    float hitDistance = FLT_MAX; // from the ray origin (near plane), meters
+    glm::vec3 hitPosition{0.0f};
+    const char* hitSource = "physics raycast";
+    const float rayLength =
+        camera->farPlane > camera->nearPlane ? camera->farPlane : kPickRayLength;
+    if (PhysicsWorld* physics = PhysicsWorld::get();
+        physics != nullptr && physics->isInitialized()) {
+        const glm::vec3 to = ray.origin + ray.direction * rayLength;
+        if (const std::optional<PhysicsWorld::RayHit> hit = physics->raycast(ray.origin, to)) {
+            if (Node* bodyNode = findBodyNode(impl.sceneRoot, hit->bodyId);
+                bodyNode != nullptr) {
+                hitNode = bodyNode;
+                hitDistance = hit->fraction * rayLength;
+                hitPosition = hit->position;
+            } else {
+                VLK_LOG_INFO("Editor: physics hit body {} has no node in the scene tree",
+                             hit->bodyId);
+            }
+        }
+    }
+
+    // 2) CPU triangle picking over MeshNodes (covers nodes without physics
+    //    bodies). The closer of the two hits wins.
+    MeshPickResult best;
+    pickMeshTriangles(impl.sceneRoot, ray, impl.pickMeshCache, best);
+    if (best.node != nullptr && best.distance < hitDistance) {
+        hitNode = best.node;
+        hitDistance = best.distance;
+        hitPosition = best.position;
+        hitSource = "mesh raycast";
+    }
+
+    if (hitNode != nullptr) {
+        impl.selected = hitNode; // hierarchy + inspector read `selected`
+        VLK_LOG_INFO("Editor: picked '{}' ({}, distance {:.2f}, hit at {:.2f} {:.2f} {:.2f})",
+                     hitNode->name(), hitSource, hitDistance, hitPosition.x, hitPosition.y,
+                     hitPosition.z);
+        return;
+    }
+
+    // 3) Miss: a plain click clears the selection, Shift+click keeps it
+    //    (documented in the Viewport panel hint).
+    if (keepOnMiss) {
+        VLK_LOG_INFO("Editor: picked nothing — selection kept ({})",
+                     impl.selected != nullptr ? impl.selected->name() : std::string("none"));
+        return;
+    }
+    if (impl.selected != nullptr)
+        VLK_LOG_INFO("Editor: picked nothing — selection cleared");
+    impl.selected = nullptr;
+}
+
 void Editor::drawViewportPanel() {
     Impl& impl = *impl_;
 
@@ -1629,16 +2062,19 @@ void Editor::drawViewportPanel() {
         setUseEditorCamera(fly);
     ImGui::SameLine();
     if (impl.useEditorCamera)
-        ImGui::TextDisabled("RMB look · WASD+QE move · Wheel dolly · Shift = x2");
+        ImGui::TextDisabled("Click: select · Shift+click empty space keeps the selection · "
+                            "RMB look · WASD+QE move · Wheel dolly · Shift = x2");
     else
-        ImGui::TextDisabled("Enable the fly camera for look/move controls; gizmos work either way.");
+        ImGui::TextDisabled("Click: select · Shift+click empty space keeps the selection · "
+                            "enable the fly camera for look/move controls");
 
     ImGui::Unindent(6.0f);
     ImGui::Separator();
 
     // -- Camera preview ---------------------------------------------------------
     float imageRect[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    if (!refreshViewportPreview(imageRect)) {
+    const bool hasPreview = refreshViewportPreview(imageRect);
+    if (!hasPreview) {
         impl.imageHovered = false;
         ImGui::TextDisabled("No camera preview: the active pipeline has no "
                             "offscreen target (apply a pipeline with a scene pass "
@@ -1652,7 +2088,13 @@ void Editor::drawViewportPanel() {
              impl.editorCamera != nullptr)
         impl.renderer->setCamera(findCamera(impl.sceneRoot)); // stale binding cleanup
 
-    // -- Gizmo over the preview ----------------------------------------------------
+    // -- Viewport picking + gizmo -----------------------------------------------------
+    // Picking runs before the gizmo: the click resolves this frame and the
+    // freshly selected node's gizmo appears next frame. IsUsing() here still
+    // reflects the gizmo's state from the previous Manipulate, so a click that
+    // landed on a handle is suppressed (latched in the gesture).
+    if (hasPreview)
+        updateViewportPicking();
     drawViewportGizmo();
 
     // Selection summary (unchanged from the shell).

@@ -7,6 +7,7 @@
 namespace vlk {
 
 void MeshNode::vlkSerializeProperties(Serializer& s) {
+    TransformNode::vlkSerializeProperties(s);
     s.field("meshPath", meshPath);
     s.field("material", material);
 }
