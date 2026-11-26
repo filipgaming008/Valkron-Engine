@@ -246,6 +246,42 @@
                                         "focusable": true
                                     }
                                 ]
+                            },
+                            {
+                                "type": "Panel",
+                                "name": "input-panel",
+                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                "offsets": [210.0, 384.0, 530.0, 544.0],
+                                "color": [0.0, 0.0, 0.0, 0.0],
+                                "children": [
+                                    {
+                                        "type": "Label",
+                                        "name": "input-title",
+                                        "anchors": [0.0, 0.0, 1.0, 0.0],
+                                        "offsets": [0.0, 0.0, 0.0, 28.0],
+                                        "text": "TextInput: click, type, Enter submits",
+                                        "fontSize": 18.0,
+                                        "textColor": [0.8, 0.84, 0.9, 1.0]
+                                    },
+                                    {
+                                        "type": "TextInput",
+                                        "name": "demo-name",
+                                        "anchors": [0.0, 0.0, 1.0, 0.0],
+                                        "offsets": [0.0, 36.0, 0.0, 76.0],
+                                        "focusable": true,
+                                        "text": "Valkron",
+                                        "placeholder": "Player name"
+                                    },
+                                    {
+                                        "type": "TextInput",
+                                        "name": "demo-pass",
+                                        "anchors": [0.0, 0.0, 1.0, 0.0],
+                                        "offsets": [0.0, 88.0, 0.0, 128.0],
+                                        "focusable": true,
+                                        "placeholder": "Password",
+                                        "password": true
+                                    }
+                                ]
                             }
                         ]
                     },

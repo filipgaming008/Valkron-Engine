@@ -131,6 +131,7 @@ int Application::run() {
     registerNodeType<VBox>();
     registerNodeType<HBox>();
     registerNodeType<Grid>();
+    registerNodeType<TextInput>();
     registerScriptType<LuaScript>();
 
     // Scripts reach engine systems through the process-wide host context.
@@ -205,6 +206,7 @@ int Application::run() {
         // Publish the frame context for everything the loop ticks.
         context_->sceneRoot = rootNode_.get();
         context_->fixedDt = fixedDt;
+        context_->frameTime += dt;
         currentContext() = context_.get();
 
         // The editor's play state gates simulation (rendering continues):

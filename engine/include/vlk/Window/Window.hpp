@@ -51,6 +51,12 @@ public:
     uint32_t id() const;          // stable per-window id (1, 2, ... increments per created window)
     GLFWwindow* native() const;   // for the Vulkan renderer (glfwCreateWindowSurface)
 
+    // -- Clipboard (UI-4) ---------------------------------------------------------
+    /// System clipboard text exchange (GLFW-backed). Without a native window
+    /// (headless) setClipboard is a no-op and getClipboard returns "".
+    void setClipboard(const std::string& text);
+    std::string getClipboard() const;
+
     Window() = default;
     ~Window(); // destroys the native window if it is still alive
     Window(const Window&) = delete;

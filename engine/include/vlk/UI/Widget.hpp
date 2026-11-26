@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vlk/Core/Defines.hpp"
+#include "vlk/Event/EngineEvents.hpp"
 #include "vlk/Event/EventBus.hpp"
 #include "vlk/Node/TransformNode.hpp"
 #include "vlk/Serialize/Serialize.hpp"
@@ -327,6 +328,189 @@ protected:
 private:
     EventBus::Connection sliderMoved_;
     bool dragging_ = false;
+};
+
+/// Single-line editable text field (UI-4): caret, selection, clipboard and
+/// IME-composited character entry.
+///
+/// Editing model: `caret`/`anchor` are BYTE indices into the UTF-8 `text`
+/// (movement is UTF-8-aware — it never lands on a continuation byte; glyph
+/// metrics are per-byte, exact for the ASCII the Font bakes). Editing ops are
+/// public so tests drive the state machine headless; the EventBus
+/// subscriptions (installed in onStart) route the window's raw events into
+/// the same ops: TextTyped inserts (one event per codepoint, IME-composited),
+/// KeyPressed handles arrows/Home/End/Backspace/Delete (Shift extends the
+/// selection), Enter emits "submitted", Ctrl+A/C/X drive selection +
+/// clipboard.
+///
+/// Focus: the widget reacts to keyboard only while `focused`. A click inside
+/// focuses it and defocuses every other widget in the tree (one focused
+/// widget per tree — the game UI has no separate focus groups yet). Click
+/// positions the caret via Font metrics (glyph-width walk); double-click
+/// selects the word under the cursor; press-drag-select extends the
+/// selection from the press anchor.
+///
+/// Input-gating interplay with the editor (documented contract): Window
+/// publishes raw GLFW events to the EventBus unconditionally — the editor's
+/// ImGui consumes its own copy through its backend, and the
+/// InputManager::setUIWantsInput gate applies only to game ACTIONS. So a
+/// focused TextInput receives keys even while the editor viewport is
+/// hovered; the game-UI widget only acts on them when focused, and apps that
+/// must not react under the editor gate on context().playing.
+///
+/// Clipboard: goes through the Window facade (context().window). Headless
+/// (no frame context / no window) a process-local string stands in — tests
+/// round-trip through it without GLFW.
+///
+/// Rendering (riding the shared paint pipeline): the background is the
+/// standard SDF path (base onPaint — themed, fade-aware, focused state
+/// color); the text is a glyph run; the selection highlight and the caret
+/// bar are PLAIN quads (crisp rectangles — SDF shaping adds nothing for
+/// straight edges and keeps headless fake-sink assertions simple). The caret
+/// blinks at 2 Hz off context().frameTime; while the frame context carries no
+/// advancing time (see the Application integration note) it falls back to
+/// paint-observed time so the blink still runs.
+///
+/// Verification hook: with VLK_UI_TEXTINPUT_DEBUG set, the FIRST TextInput
+/// that starts arms a scripted driver (see TextInput.cpp) that exercises a
+/// demo pair of fields through the real EventBus path and logs the resulting
+/// text/caret/selection/signal/clipboard state. Inert without the env var.
+class VLK_API TextInput final : public WidgetNode {
+public:
+    VLK_NODE_TYPE(TextInput, "TextInput")
+    using WidgetNode::WidgetNode;
+
+    // -- Content ---------------------------------------------------------------
+    std::string text;
+    std::string placeholder;  ///< painted (dimmed) while text is empty
+    int max_length = 256;     ///< maximum UTF-8 byte length of `text`
+    bool password = false;    ///< paints one '*' mask glyph per byte of `text`
+
+    /// Explicit font override; nullptr defers to UIBatch::font() (the UI
+    /// renderer's default font). Not serialized.
+    std::shared_ptr<Font> font;
+
+    // -- Editing state (byte indices into text) ---------------------------------
+    size_t caretIndex() const { return caret_; }
+    size_t anchorIndex() const { return anchor_; }
+    bool hasSelection() const { return caret_ != anchor_; }
+    size_t selectionBegin() const { return std::min(caret_, anchor_); }
+    size_t selectionEnd() const { return std::max(caret_, anchor_); }
+    /// The currently selected byte range as a string (empty without a selection).
+    std::string selectedText() const {
+        return text.substr(selectionBegin(), selectionEnd() - selectionBegin());
+    }
+    /// What paint draws: text, or one mask glyph per byte in password mode.
+    std::string displayText() const;
+
+    // -- Editing operations (the EventBus handlers and tests call these) --------
+    /// Inserts at the caret, replacing any selection, clamped to max_length
+    /// (never splitting a UTF-8 sequence). Emits "text_changed" when the
+    /// text changed.
+    void insert(std::string_view inserted);
+    /// Deletes backwards: the selection, else the character before the caret.
+    void backspace();
+    /// Deletes forwards: the selection, else the character after the caret.
+    void del();
+    /// Caret movement; without `extend` the selection collapses (a plain
+    /// Left with a selection jumps to the selection's begin end — see
+    /// handleKeyPressed). Emits nothing (movement does not change the text).
+    void moveLeft(bool extendSelection = false);
+    void moveRight(bool extendSelection = false);
+    void moveHome(bool extendSelection = false);
+    void moveEnd(bool extendSelection = false);
+    /// Moves the caret to a byte index (clamped, UTF-8-aligned backwards).
+    void moveCaretTo(size_t byteIndex, bool extendSelection = false);
+    void selectAll();
+    /// Collapses the selection onto the caret.
+    void clearSelection();
+    void copyToClipboard() const;
+    void cutToClipboard();
+    void pasteFromClipboard();
+
+    // -- Event entry points (public for headless tests) --------------------------
+    /// Routes one key event; returns true when consumed (focused widgets
+    /// consume handled keys so widgets below/behind don't react).
+    bool handleKeyPressed(KeyCode code, KeyModifier modifiers);
+    /// Inserts one IME-composited codepoint (ignored while unfocused).
+    void handleTextTyped(uint32_t codepoint);
+
+    // -- WidgetNode ---------------------------------------------------------------
+    void onPaint(UIBatch& batch) override;
+    glm::vec2 preferredSize() const override;
+
+    void vlkSerializeProperties(Serializer& s) override {
+        TransformNode::vlkSerializeProperties(s);
+        vlkSerializeWidget(s);
+        s.field("text", text);
+        s.field("placeholder", placeholder);
+        s.field("maxLength", max_length);
+        s.field("password", password);
+        if (!s.isSaving()) {
+            // Loaded text: park the caret at the end (fresh editing state).
+            caret_ = anchor_ = text.size();
+        }
+    }
+
+protected:
+    WidgetStyle defaultStyle() const override;
+    void onStart() override;
+    void onDestroy() override;
+    void onMouseDown(glm::vec2 point) override;
+    void onFocusChanged() override;
+
+private:
+    /// The font click-mapping/painting use: the explicit override, else the
+    /// last font painted with (the batch's default is only known at paint
+    /// time). Null until the first paint with any font available.
+    const Font* effectiveFont() const;
+
+    /// Byte index whose glyphs end nearest `x` (px, rect space) — the glyph
+    /// width walk that maps clicks to carets. The click lands after a glyph
+    /// once it passes the glyph's midpoint.
+    size_t caretAtX(float x) const;
+    /// Pen x offset (px, rect space) of byte index `byteIndex` within
+    /// displayText() at the resolved fontSize.
+    float displayOffsetX(size_t byteIndex) const;
+
+    /// Focuses this widget and defocuses every other widget in the tree.
+    void takeFocus();
+
+    /// Blink clock: context().frameTime when the frame context advances it,
+    /// else paint-observed time (see the class comment).
+    double blinkTime() const;
+
+    void emitTextChanged();
+
+    size_t caret_ = 0;
+    size_t anchor_ = 0;
+    bool dragging_ = false;
+
+    // Double-click detection (steady seconds, rect space x).
+    double lastClickTime_ = -10.0;
+    float lastClickX_ = 0.0f;
+
+    // Last MouseMoved cursor position (MouseButtonPressed carries no
+    // position — clicks use this).
+    glm::vec2 lastCursorPosition_{};
+    float textPaddingX_ = 8.0f; ///< text inset from the rect's left edge
+    float caretWidth_ = 2.0f;
+
+    // Blink fallback clock (paint-observed time; see blinkTime).
+    double paintClock_ = 0.0;
+    double lastPaintStamp_ = -1.0;
+    int lastLoggedBlinkPhase_ = -1; ///< VLK_UI_TEXTINPUT_DEBUG phase-flip logs
+
+    const Font* lastPaintFont_ = nullptr;
+
+    EventBus::Connection keyPressed_;
+    EventBus::Connection textTyped_;
+    // Own mouse subscriptions, installed BEFORE the base routing (which
+    // consumes clicks and passes the rect center — TextInput needs the real
+    // cursor position for caret mapping).
+    EventBus::Connection mouseMoved_;
+    EventBus::Connection mousePressed_;
+    EventBus::Connection mouseReleased_;
 };
 
 /// Read-only fill indicator (0..1).

@@ -240,6 +240,24 @@ GLFWwindow* Window::native() const {
 }
 
 // ---------------------------------------------------------------------------
+// Clipboard (UI-4)
+// ---------------------------------------------------------------------------
+
+void Window::setClipboard(const std::string& text) {
+    if (!window_)
+        return;
+    glfwSetClipboardString(window_, text.c_str());
+}
+
+std::string Window::getClipboard() const {
+    if (!window_)
+        return {};
+    if (const char* text = glfwGetClipboardString(window_))
+        return std::string(text);
+    return {};
+}
+
+// ---------------------------------------------------------------------------
 // GLFW callbacks (every event is published to the global bus)
 // ---------------------------------------------------------------------------
 
