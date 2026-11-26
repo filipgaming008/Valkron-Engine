@@ -920,6 +920,29 @@ bool Renderer::getTextureView(std::string_view assetPath, OffscreenViewInfo& out
     return false;
 }
 
+/// ED-9 (icon hot swap): drops the path-cache entry + destroys the cached
+/// texture, so the next getTextureView() re-decodes the file. Mirrors the
+/// stale-entry retry inside getTextureView (erase + fresh load) but forces
+/// it eagerly — the icon reload's "overwritten PNG appears" path.
+bool Renderer::invalidateTextureAsset(std::string_view assetPath) {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::invalidateTextureAsset called before init");
+        return false;
+    }
+    Impl& impl = *impl_;
+    const std::string key = fs::normalized(assetPath);
+    const auto cached = impl.resources.texturePathCache.find(key);
+    if (cached == impl.resources.texturePathCache.end())
+        return false; // nothing cached under this path
+    const uint32_t textureId = cached->second;
+    impl.resources.texturePathCache.erase(cached);
+    if (textureId != 0 && textureId != impl.resources.defaultWhiteTextureId) {
+        impl.resources.destroyTexture(impl.context, textureId);
+        ++impl.textureEpoch; // the view/sampler handed out for this id are gone
+    }
+    return true;
+}
+
 const CameraNode* Renderer::activeCamera() const {
     if (impl_ == nullptr)
         return nullptr;

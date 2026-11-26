@@ -1,0 +1,21 @@
+{
+  "icons": {
+    "play":         { "path": "editor/icons/play.png",         "size": 16 },
+    "pause":        { "path": "editor/icons/pause.png",        "size": 16 },
+    "stop":         { "path": "editor/icons/stop.png",         "size": 16 },
+    "folder":       { "path": "editor/icons/folder.png",       "size": 16 },
+    "folder_open":  { "path": "editor/icons/folder_open.png",  "size": 16 },
+    "file_scene":   { "path": "editor/icons/file_scene.png",   "size": 16 },
+    "file_lua":     { "path": "editor/icons/file_lua.png",     "size": 16 },
+    "file_texture": { "path": "editor/icons/file_texture.png", "size": 16 },
+    "file_mesh":    { "path": "editor/icons/file_mesh.png",    "size": 16 },
+    "file_audio":   { "path": "editor/icons/file_audio.png",   "size": 16 },
+    "file_font":    { "path": "editor/icons/file_font.png",    "size": 16 },
+    "file_project": { "path": "editor/icons/file_project.png", "size": 16 },
+    "file":         { "path": "editor/icons/file.png",         "size": 16 },
+    "camera":       { "path": "editor/icons/camera.png",       "size": 16 },
+    "mesh":         { "path": "editor/icons/mesh.png",         "size": 16 },
+    "save":         { "path": "editor/icons/save.png",         "size": 16 },
+    "refresh":      { "path": "editor/icons/refresh.png",      "size": 16 }
+  }
+}

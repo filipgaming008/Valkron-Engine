@@ -190,6 +190,16 @@ public:
     /// False when the asset cannot be loaded.
     bool getTextureView(std::string_view assetPath, OffscreenViewInfo& out) const;
 
+    /// ED-9 (icon hot swap): drops the GPU texture cached for `assetPath` —
+    /// the texture-store path-cache entry is erased and the texture is
+    /// destroyed (epoch bump, so epoch-tracking consumers re-wrap), making
+    /// the next getTextureView() re-decode the file from disk. False when
+    /// nothing is cached under the path. Only for editor-owned textures no
+    /// material samples: existing descriptor sets holding the old view must
+    /// re-resolve through getTextureView (the editor's IconCache does) — the
+    /// caller quiesces the GPU first (the editor's reload path waits idle).
+    bool invalidateTextureAsset(std::string_view assetPath);
+
     /// The camera node bound to the view the editor preview renders (ED-8.1):
     /// the EDITOR view's camera when the pipeline declares an editor-view
     /// scene pass, else the GAME view's camera (the default single-view

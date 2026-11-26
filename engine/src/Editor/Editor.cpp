@@ -4,6 +4,7 @@
 #include "vlk/Core/FileSystem.hpp"
 #include "vlk/Core/Log.hpp"
 #include "vlk/Editor/AssetBrowser.hpp"
+#include "vlk/Editor/IconCache.hpp"
 #include "vlk/Editor/PlaySnapshot.hpp"
 #include "vlk/Editor/Project.hpp"
 #include "vlk/Editor/ViewportPicking.hpp"
@@ -106,6 +107,19 @@ ImVec2 letterboxSize(ImVec2 avail, float aspect) {
             size.y = avail.x / aspect;
     }
     return size;
+}
+
+/// ED-9: the icon-debug log's state names.
+const char* iconStateName(IconCache::State state) {
+    switch (state) {
+        case IconCache::State::Ready:
+            return "ready";
+        case IconCache::State::Fallback:
+            return "fallback";
+        case IconCache::State::Missing:
+            return "missing";
+    }
+    return "?";
 }
 
 /// Undo/redo history cap (entries).
@@ -662,6 +676,23 @@ struct Editor::Impl {
     std::string pendingBrowserToggle;
     bool browserDumpVisible = false;
 
+    // -- Icons (ED-9) -----------------------------------------------------------
+    /// Hot-swappable editor icon set: the manifest
+    /// (`app/assets/editor/icons.json`) + the wrapped icon textures, resolved
+    /// per drawing slot through ensureIcon(). The manifest loads lazily on
+    /// the first slot (Paths must be initialized — it is, before the editor
+    /// renders); Help > Reload Icons re-reads it.
+    IconCache icons;
+    bool iconsManifestTried = false;
+    /// Loads the icon manifest once (first use; a missing manifest retries
+    /// through the Help > Reload Icons path).
+    void ensureIconManifest() {
+        if (iconsManifestTried)
+            return;
+        iconsManifestTried = true;
+        icons.loadManifest(IconCache::defaultManifestPath());
+    }
+
     // -- Script tabs (ED-4, ED-7) ---------------------------------------------------
     /// Script edit tabs live in the Editor, not the SceneManager: they hold
     /// a text buffer + a file path, never a scene tree, so selecting one
@@ -848,7 +879,7 @@ struct Editor::Impl {
 
     // -- Browser debug hook (ED-4 verification; inert without the env var) --------
     struct BrowserDebugStep {
-        enum class Kind { Wait, List, Filter, Refresh, Open, Scenes, Scripts, Edit, Save, Texture, ProjectPicker, Toggle, Rows, ScriptTab, CloseScript, Answer, Quit };
+        enum class Kind { Wait, List, Filter, Refresh, Open, Scenes, Scripts, Edit, Save, Texture, ProjectPicker, Toggle, Rows, ScriptTab, CloseScript, Answer, IconInfo, IconsReload, Quit };
         Kind kind = Kind::Wait;
         uint64_t frames = 0; // Wait: frames to hold
         std::string text;    // Filter/Open/Edit/Texture/Toggle: argument
@@ -1301,6 +1332,9 @@ void Editor::shutdown() {
         ImGui_ImplVulkan_RemoveTexture(impl.texturePreview.set);
         impl.texturePreview = {};
     }
+    // ED-9: the icon cache's wrapped sets (plus any queued while a reload
+    // ran) go back to ImGui's pool under the same quiesce.
+    impl.icons.freeAllNow();
 
     // The last submitted frames may still reference ImGui's GPU objects
     // (per-frame vertex/index buffers, pipeline, descriptor sets): go through
@@ -1744,6 +1778,8 @@ void Editor::render(CommandBuffer* cmd) {
     // past the ImGui draw data that still referenced them — see
     // freeTextureSetSoon).
     impl.applyPendingSetFrees();
+    // ED-9: the icon cache's own deferred-free queue (same 8-frame rule).
+    impl.icons.nextFrame();
 
     // A scene switch or deferred delete may have destroyed the selection.
     if (impl.selected && !isNodeInTree(impl.sceneRoot, impl.selected))
@@ -1939,6 +1975,12 @@ void Editor::drawMainWindow() {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Help")) {
+            // ED-9: the hot-swap action — re-reads the icon manifest +
+            // re-resolves every icon texture from disk (overwrite a PNG
+            // file, then this).
+            if (ImGui::MenuItem("Reload Icons"))
+                reloadIcons();
+            ImGui::Separator();
             if (ImGui::MenuItem("About Valkron"))
                 ImGui::OpenPopup("About Valkron");
             ImGui::EndMenu();
@@ -3009,11 +3051,99 @@ void Editor::restartRigidBody(Node* node) {
 /// play session — inspector edits, deletes and reparents all affect the live
 /// run and are DISCARDED when Stop restores the pre-play snapshot. The hint
 /// below tells the user; nothing is disabled.
+// ---------------------------------------------------------------------------
+// Icons (ED-9)
+// ---------------------------------------------------------------------------
+
+/// ED-9: resolves one icon slot through the IconCache (manifest lazy-load on
+/// the first slot of the session).
+IconCache::Resolved Editor::ensureIcon(const char* iconName) {
+    Impl& impl = *impl_;
+    impl.ensureIconManifest();
+    return impl.icons.ensure(iconName, impl.renderer);
+}
+
+/// ED-9: the image part of an icon slot — vertically centered on the current
+/// text line (the row/popup line the caller positioned the cursor on);
+/// `restoreTextY` puts the cursor back on the text baseline afterwards so a
+/// following SameLine text stays aligned.
+void Editor::drawIconImage(const IconCache::Resolved& icon, bool restoreTextY) {
+    if (icon.state != IconCache::State::Ready || icon.descriptorSet == nullptr)
+        return;
+    const float size = static_cast<float>(icon.displaySize);
+    const float textY = ImGui::GetCursorPosY();
+    ImGui::SetCursorPosY(textY + (ImGui::GetFrameHeight() - size) * 0.5f);
+    const ImTextureID texture =
+        static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(icon.descriptorSet));
+    ImGui::Image(texture, ImVec2(size, size));
+    ImGui::SameLine();
+    ImGui::SetCursorPosY(restoreTextY ? textY : ImGui::GetCursorPosY());
+}
+
+IconButtonResult Editor::iconButton(const char* id, const char* iconName,
+                                    const char* tooltip, float width) {
+    return iconButton(id, ensureIcon(iconName), tooltip, width);
+}
+
+/// ED-9: an icon-only button — the button IS the image (ImGui::ImageButton in
+/// the fixed `width` slot, or content-sized when width == 0) + a hover
+/// tooltip. `drawn == false` when the icon is unavailable: the caller renders
+/// its pre-ED-9 text button as the text fallback instead (a same-sized text
+/// button keeps the toolbar layout stable across the swap).
+IconButtonResult Editor::iconButton(const char* id, const IconCache::Resolved& icon,
+                                    const char* tooltip, float width) {
+    IconButtonResult result;
+    if (icon.state != IconCache::State::Ready || icon.descriptorSet == nullptr)
+        return result; // not drawn — the caller's text fallback runs
+
+    // The overlay idiom: a textless button sized to the icon (or the
+    // requested slot width), the image drawn over its frame, vertically (and
+    // for wider slots horizontally) centered. The image claims no click
+    // area — the button beneath stays the hovered/activated item.
+    const float size = static_cast<float>(icon.displaySize);
+    const ImVec2 pad = ImGui::GetStyle().FramePadding;
+    const float slot = width > 0.0f ? width : size + pad.x * 2.0f;
+    result.drawn = true;
+    result.clicked = ImGui::Button(id, ImVec2(slot, 0.0f));
+    ImGui::SetItemTooltip("%s", tooltip);
+    const ImVec2 min = ImGui::GetItemRectMin();
+    const ImVec2 max = ImGui::GetItemRectMax();
+    const ImTextureID texture =
+        static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(icon.descriptorSet));
+    ImGui::SetCursorScreenPos(ImVec2(min.x + (slot - size) * 0.5f,
+                                     min.y + (max.y - min.y - size) * 0.5f));
+    ImGui::Image(texture, ImVec2(size, size));
+    return result;
+}
+
+/// ED-9: Help > Reload Icons — re-reads the manifest + re-resolves every icon
+/// from disk (hot swap: overwrite a PNG file, then this; also lifts text
+/// fallbacks once missing files are restored). GPU quiesce + texture-cache
+/// invalidation + deferred set frees are the reload internals (IconCache).
+void Editor::reloadIcons() {
+    Impl& impl = *impl_;
+    impl.ensureIconManifest();
+    const size_t count = impl.icons.reload({}, impl.renderer);
+    if (count == 0)
+        VLK_LOG_WARN("Editor: Reload Icons changed nothing (the previous manifest "
+                     "stays active)");
+}
+
 void Editor::drawPlayToolbar() {
     Impl& impl = *impl_;
 
     const bool playing = impl.playState == PlayState::Playing;
-    if (ImGui::Button(playing ? "Pause" : "Play")) {
+    // ED-9: the transport buttons are ICON buttons while the icon set is
+    // loaded — tooltip-only (no inline text label): the state text right of
+    // the buttons ("Stopped/Playing/Paused" + hints) carries the state, the
+    // tooltip names the action. An unavailable icon (missing PNG, failed
+    // decode) keeps the pre-ED-9 TEXT button in the same slot — the text
+    // fallback.
+    const IconButtonResult playButton = iconButton(
+        "##transport", playing ? "pause" : "play",
+        playing ? "Pause (freeze the simulation)" : "Play (snapshot the scene and run)");
+    if (playButton.drawn ? playButton.clicked
+                         : ImGui::Button(playing ? "Pause" : "Play")) {
         if (playing)
             pause();
         else
@@ -3022,7 +3152,9 @@ void Editor::drawPlayToolbar() {
     ImGui::SameLine();
     // Stop outside a play session is a no-op — the button is disabled there.
     ImGui::BeginDisabled(impl.playState == PlayState::Stopped);
-    if (ImGui::Button("Stop"))
+    const IconButtonResult stopButton =
+        iconButton("##transportStop", "stop", "Stop (restore the pre-play snapshot)");
+    if (stopButton.drawn ? stopButton.clicked : ImGui::Button("Stop"))
         stop();
     ImGui::EndDisabled();
 
@@ -4135,14 +4267,19 @@ void Editor::drawBrowserPanel() {
     ImGui::SetNextWindowSize(ImVec2(280.0f, 260.0f), ImGuiCond_FirstUseEver);
     ImGui::Begin("Assets");
 
-    // Filter box + Refresh button.
+    // Filter box + Refresh button (ED-9: the refresh-icon button in the same
+    // 72px slot while the icon set is loaded; the text button otherwise).
+    const IconCache::Resolved refreshIcon = ensureIcon("refresh");
     const float refreshWidth = 72.0f;
     ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - refreshWidth -
                             ImGui::GetStyle().ItemSpacing.x);
     if (ImGui::InputText("##filter", impl.browserFilter, sizeof(impl.browserFilter)))
         impl.browser.setFilter(impl.browserFilter);
     ImGui::SameLine();
-    if (ImGui::Button("Refresh", ImVec2(refreshWidth, 0.0f)))
+    const IconButtonResult refresh =
+        iconButton("##refreshAssets", refreshIcon, "Rescan the asset tree", refreshWidth);
+    if (refresh.drawn ? refresh.clicked
+                      : ImGui::Button("Refresh", ImVec2(refreshWidth, 0.0f)))
         impl.browser.refresh();
 
     // Auto-refresh (2 Hz mtime poll): the LISTING follows the directory
@@ -4203,12 +4340,25 @@ void Editor::drawBrowserPanel() {
             // The last-clicked row (Enter opens it) is highlighted.
             if (impl.browserSelectedRow == row.relPath)
                 flags |= ImGuiTreeNodeFlags_Selected;
-            const std::string label =
-                std::format("{} {}", row.isDirectory ? "[D]" : "[F]", row.name);
             // The row's ID must be captured BEFORE TreeNodeEx pushes (the
             // pending-toggle write below targets the exact storage key).
             const ImGuiID rowId = ImGui::GetID("##row");
-            const bool opened = ImGui::TreeNodeEx("##row", flags, "%s", label.c_str());
+            // ED-9: the row icon — folder vs folder_open (the folder's stored
+            // open state BEFORE this click's toggle; the same storage the
+            // verification hook writes), else the extension-mapped file icon.
+            // The probe wraps the texture on first availability.
+            const std::string iconName = row.isDirectory
+                ? std::string(ImGui::GetStateStorage()->GetInt(rowId, 1) != 0
+                                  ? "folder_open"
+                                  : "folder")
+                : IconCache::fileIconFor(row.path.extension().string());
+            const IconCache::Resolved rowIcon = ensureIcon(iconName.c_str());
+            const bool iconReady =
+                rowIcon.state == IconCache::State::Ready && rowIcon.descriptorSet != nullptr;
+            const std::string label =
+                std::format("{} {}", IconCache::fallbackGlyph(iconName), row.name);
+            const bool opened = ImGui::TreeNodeEx("##row", flags, "%s",
+                                                  iconReady ? "" : label.c_str());
             ++visibleRowCount;
 
             // Click selects (Enter opens the selection); folders toggle here
@@ -4219,6 +4369,15 @@ void Editor::drawBrowserPanel() {
             if (!row.isDirectory && ImGui::IsItemHovered() &&
                 ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
                 openBrowserEntry(row);
+
+            // ED-9: the icon form's name — the TreeNode's label is empty
+            // there, so the row's text draws after the image (the fallback
+            // keeps the "[D]/[F] <name>" label form above).
+            if (iconReady) {
+                ImGui::SameLine();
+                drawIconImage(rowIcon, /*restoreTextY=*/true);
+                ImGui::TextUnformatted(row.name.c_str());
+            }
 
             // Size column (files only): drawn after the interaction checks so
             // IsItemClicked/IsItemHovered above still refer to the row item.
@@ -4353,6 +4512,16 @@ void Editor::drawScriptsMenu() {
                             /*selected=*/static_cast<int64_t>(script.id) ==
                                 impl.activeScriptId))
             selectViewportTab(static_cast<int>(index));
+        // ED-9: the script's file icon, right-aligned in the menu row (a
+        // MenuItem has no image slot; the image claims no click area).
+        const IconCache::Resolved scriptIcon = ensureIcon("file_lua");
+        if (scriptIcon.state == IconCache::State::Ready) {
+            ImGui::SameLine();
+            ImGui::SetCursorPosX(ImGui::GetWindowSize().x -
+                                 static_cast<float>(scriptIcon.displaySize) -
+                                 ImGui::GetStyle().FramePadding.x * 2.0f);
+            drawIconImage(scriptIcon, /*restoreTextY=*/false);
+        }
     }
     ImGui::Separator();
     if (ImGui::MenuItem("Open Script..."))
@@ -4584,6 +4753,9 @@ void Editor::drawMeshInfo() {
 
     if (!ImGui::BeginPopup("Mesh Info"))
         return;
+    // ED-9: the file-type icon prefix (nothing drawn while the icon is
+    // unavailable — the text fallback is the pre-ED-9 line).
+    drawIconImage(ensureIcon("file_mesh"), /*restoreTextY=*/false);
     ImGui::Text("%s", impl.meshInfo.assetPath.c_str());
     ImGui::Separator();
     if (!impl.meshInfo.parsed || impl.meshInfo.failed) {
@@ -4626,6 +4798,11 @@ void Editor::drawMeshInfo() {
 ///                    ("\\n" unescapes to a newline) and mark it dirty
 ///     "save"         save the ACTIVE script tab to disk (the Ctrl+S path)
 ///     "texture:REL"  texture-preview equivalent (logs the resolved view)
+///     "pickproject"  the File > Open Project... picker path
+///     "iconinfo"     ED-9: log every icon slot (name -> ready/fallback/
+///                    missing, manifest path, display size)
+///     "icons:reload" ED-9: the Help > Reload Icons path (re-read the
+///                    manifest + re-decode the icon textures)
 ///     "wait:N"       gate the following steps for N editor frames
 ///     "quit"         invoke the editor quit callback (graceful shutdown)
 /// Example: "list;open:scenes/ui_demo.scene;wait:30;list;
@@ -4690,6 +4867,14 @@ void Editor::updateBrowserDebugHook() {
                     // ED-6.3: the File > Open Project... picker path (raise +
                     // focus + .vproj filter).
                     push(Impl::BrowserDebugStep::Kind::ProjectPicker);
+                } else if (item == "iconinfo") {
+                    // ED-9: log every icon slot's state (manifest entry,
+                    // ready/fallback/missing, display size).
+                    push(Impl::BrowserDebugStep::Kind::IconInfo);
+                } else if (item == "icons:reload") {
+                    // ED-9: the Help > Reload Icons path (re-read the
+                    // manifest + re-decode the textures).
+                    push(Impl::BrowserDebugStep::Kind::IconsReload);
                 } else if (item.rfind("toggle:", 0) == 0) {
                     // ED-6.3: flip a FOLDER row's open state (the expand/
                     // collapse click path; the row loop applies it).
@@ -4724,7 +4909,8 @@ void Editor::updateBrowserDebugHook() {
                              "(expected 'list'/'rows'/'toggle:FOLDER'/'filter:TEXT'/"
                              "'refresh'/'open:REL'/'scenes'/'scripts'/'scripttab:N'/"
                              "'closescript'/'answer:save|dont|cancel'/'edit:TEXT'/'save'/"
-                             "'texture:REL'/'pickproject'/'wait:N'/'quit', "
+                             "'texture:REL'/'pickproject'/'iconinfo'/'icons:reload'/"
+                             "'wait:N'/'quit', "
                              "semicolon-separated)",
                              spec);
                 impl.browserDebugSteps.clear();
@@ -4874,6 +5060,27 @@ void Editor::updateBrowserDebugHook() {
                 break;
             case Impl::BrowserDebugStep::Kind::Rows:
                 impl.browserDumpVisible = true; // the panel logs on its next pass
+                break;
+            case Impl::BrowserDebugStep::Kind::IconInfo: {
+                // ED-9: every icon slot's state (the manifest drives the
+                // order — sorted names).
+                impl.ensureIconManifest();
+                VLK_LOG_INFO("Editor: icon-debug manifest: {} icons, {} wrapped sets",
+                             impl.icons.manifestSize(), impl.icons.cachedSetCount());
+                for (const std::string& name : impl.icons.manifestNames()) {
+                    const IconCache::Resolved icon =
+                        impl.icons.ensure(name, impl.renderer);
+                    const IconInfo* info = impl.icons.find(name);
+                    VLK_LOG_INFO("Editor: icon-debug   '{}' -> {} (path '{}', {}px)",
+                                 name, iconStateName(icon.state),
+                                 info != nullptr ? info->assetPath : "",
+                                 icon.displaySize);
+                }
+                break;
+            }
+            case Impl::BrowserDebugStep::Kind::IconsReload:
+                VLK_LOG_INFO("Editor: browser-debug -> Reload Icons");
+                reloadIcons();
                 break;
             case Impl::BrowserDebugStep::Kind::Quit:
                 VLK_LOG_INFO("Editor: browser-debug quit");
@@ -5428,7 +5635,10 @@ void Editor::drawViewportPanel() {
                 ImGui::Indent(6.0f);
                 ImGui::TextDisabled("%s", script.path.string().c_str());
                 ImGui::SameLine();
-                if (ImGui::Button("Save")) {
+                // ED-9: the save-icon button (the text button as fallback).
+                const IconButtonResult save =
+                    iconButton("##scriptSave", "save", "Save the script to disk (Ctrl+S)");
+                if (save.drawn ? save.clicked : ImGui::Button("Save")) {
                     for (size_t saveIndex = 0; saveIndex < impl.scriptTabs.size();
                          ++saveIndex) {
                         if (static_cast<int64_t>(impl.scriptTabs[saveIndex].id) ==

@@ -28,6 +28,7 @@ add_executable(ValkronTests
     Ed5Tests.cpp
     Ed6Tests.cpp
     Ed8Tests.cpp
+    Ed9Tests.cpp
 )
 target_compile_features(ValkronTests PRIVATE cxx_std_23)
 target_link_libraries(ValkronTests PRIVATE Valkron::Valkron gtest_main)

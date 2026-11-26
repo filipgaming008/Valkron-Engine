@@ -2,6 +2,7 @@
 
 #include "vlk/Core/Defines.hpp"
 #include "vlk/Editor/AssetBrowser.hpp"
+#include "vlk/Editor/IconCache.hpp"
 #include "vlk/Editor/Project.hpp"
 
 #include <glm/glm.hpp>
@@ -29,6 +30,14 @@ class SerializeNode;
 /// frozen while rendering and editing continue; Play resumes it, Stop always
 /// restores the pre-play snapshot.
 enum class PlayState { Stopped, Playing, Paused };
+
+/// Result of an icon-button slot draw (ED-9, Editor::iconButton): `drawn`
+/// marks that the icon wrapped and the button IS the image (the caller must
+/// not draw its text fallback too); `clicked` is the button's activation.
+struct VLK_API IconButtonResult {
+    bool drawn = false;
+    bool clicked = false;
+};
 
 /// Editor shell (milestone B): a Dear ImGui dockspace overlaying the
 /// application window — hierarchy, inspector, viewport/stats panels and
@@ -109,6 +118,19 @@ enum class PlayState { Stopped, Playing, Paused };
 ///    asterisk), opens one via the Assets panel ("Open Script...") and closes
 ///    the current one (shared unsaved prompt). The top tab bar is scenes-only
 ///    again.
+///  - Editor icons (ED-9): a hot-swappable icon set for the editor UI —
+///    manifest `app/assets/editor/icons.json` (semantic name -> asset-
+///    relative PNG + display size) through the engine serializer, textures
+///    via the shared registry (Renderer::getTextureView) wrapped per the
+///    ED-4 epoch pattern, replaced sets freed deferred (the ED-8 rule).
+///    Applied to the transport buttons (icon + tooltip), the browser rows
+///    (folder/file-type icons replacing the "[D]"/"[F]" prefixes), the
+///    Scripts menu items, the mesh info panel and the browser Refresh /
+///    script Save buttons. Any unavailable icon (no entry, missing file,
+///    failed decode, headless) falls back to its pre-ED-9 text glyph;
+///    Help > Reload Icons re-reads the manifest + re-decodes the PNGs.
+///    Tab labels cannot take inline images (ImGui limitation) — they stay
+///    text.
 class VLK_API Editor {
 public:
     Editor();
@@ -448,6 +470,31 @@ private:
     /// there is no separate editor view: the preview IS the game view, so
     /// only setCamera(previewCamera) runs.
     void bindCameras(CameraNode* previewCamera, CameraNode* sceneCamera);
+
+    // -- Icons (ED-9) -------------------------------------------------------------
+    /// Resolves one icon slot through the IconCache (lazily loads the
+    /// manifest on first use). Ready -> the wrapped ImGui texture + display
+    /// size; Missing/Fallback -> the caller draws its text glyph.
+    IconCache::Resolved ensureIcon(const char* iconName);
+    /// An icon-only button: when the icon resolves, the button IS the image
+    /// (textless button with the icon drawn over its frame, vertically
+    /// centered; the fixed `width` slot or content-sized at 0) + a hover
+    /// tooltip. Not drawn when the icon is unavailable — the caller renders
+    /// its pre-ED-9 text button as the text fallback instead.
+    IconButtonResult iconButton(const char* id, const char* iconName,
+                                const char* tooltip, float width = 0.0f);
+    IconButtonResult iconButton(const char* id, const IconCache::Resolved& icon,
+                                const char* tooltip, float width = 0.0f);
+    /// The icon-image part of a slot (vertically centered on the current
+    /// text line; `restoreTextY` puts the cursor back on the text baseline
+    /// afterwards so following SameLine text stays aligned). Nothing drawn
+    /// when the slot is not Ready.
+    void drawIconImage(const IconCache::Resolved& icon, bool restoreTextY);
+    /// Help > Reload Icons: re-reads the icon manifest + re-resolves every
+    /// icon from disk (the hot-swap action — overwrite a PNG, then this;
+    /// also lifts text fallbacks once missing files are restored).
+    void reloadIcons();
+
     void drawStatsPanel();
     void requestNewScene();
     void saveCurrentScene();
