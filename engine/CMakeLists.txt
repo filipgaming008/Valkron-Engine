@@ -95,8 +95,10 @@ target_link_libraries(vlk_vma PUBLIC vlk_volk)
 # miniaudio (implementation compiled here; Linux backends need dl/pthread)
 add_library(vlk_miniaudio STATIC "${CMAKE_CURRENT_SOURCE_DIR}/src/ThirdParty/miniaudio_impl.cpp")
 target_include_directories(vlk_miniaudio PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/vendor/miniaudio")
-find_library(MA_DL_LIB dl REQUIRED)
-target_link_libraries(vlk_miniaudio PUBLIC pthread "${MA_DL_LIB}" m)
+if(UNIX)
+    find_library(MA_DL_LIB dl REQUIRED)
+    target_link_libraries(vlk_miniaudio PUBLIC pthread "${MA_DL_LIB}" m)
+endif()
 
 # Lua 5.4 (vendored sources; excludes the standalone interpreter mains)
 file(GLOB VLK_LUA_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua/*.c")
@@ -106,8 +108,10 @@ target_include_directories(vlk_lua SYSTEM PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua"
     "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lua_shim"  # our <lua.hpp> shim shadows system Lua
 )
-find_library(LUA_M_LIB m REQUIRED)
-target_link_libraries(vlk_lua PUBLIC "${LUA_M_LIB}")
+if(UNIX)
+    find_library(LUA_M_LIB m REQUIRED)
+    target_link_libraries(vlk_lua PUBLIC "${LUA_M_LIB}")
+endif()
 
 # sol2 (header-only C++ bindings)
 add_library(vlk_sol2 INTERFACE)
