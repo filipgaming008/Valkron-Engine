@@ -307,3 +307,226 @@ ED-1 (picking + gizmo fixes)  →  ED-2 (play/stop)  →  ED-3 (tabs)
    →  ED-4 (browser + script tabs)  →  ED-5 (project files)
 ```
 Each milestone lands as its own commit after integrator verification.
+
+---
+
+# Second wave — user-reported issues (ED-6 … ED-9)
+
+Shipped-state summary of ED-1..ED-5 (context for these specs): viewport picking
++ gizmo alignment landed; Play/Pause/Stop with snapshot restore (`PlaySnapshot`
+in `engine/include/vlk/Editor/PlaySnapshot.hpp`, per-tab `playSessions` keyed by
+stable tab id, stop restore deferred to the frame boundary in
+`applyPendingNodeDestruction`); tabbed `SceneManager` (`SceneTab{root, path,
+dirty, id, rootType, suspendedTree}`, serialize-on-suspend, per-tab undo in
+`Impl::tabUndo`); asset browser (`AssetBrowser` model + `drawBrowserPanel`,
+script tabs sharing the top tab bar, `Renderer::getTextureView` +
+`OffscreenViewInfo{imageView, sampler, generation}`); `.vproj` projects
+(`Project`/`ProjectData`, File menu actions, session-shape dirty tracking).
+
+---
+
+## ED-6 — Bug-fix batch (demo nodes, play-stale-body, browser UI, tab clicks, camera)
+
+### ED-6.1 — Demo geometry becomes scene nodes (user item 1)
+The sphere/cube/floor in the viewport are drawn by `app/src/main.cpp`
+`onRender` via direct `renderer.drawMesh` calls (legacy pre-MeshNode demo
+path): the falling crate + floor are RigidBodyNodes whose VISUALS live in
+main.cpp, and the sphere is a raw static draw with no node at all — invisible
+to the hierarchy, unpickable, uneditable.
+**Fix**: migrate all demo visuals into `app/assets/scenes/sandbox.scene` as
+scene nodes; strip the direct draws from main.cpp:
+- crate: keep RigidBodyNode "crate"; add a MeshNode child (mesh
+  "meshes/unit_box.gltf") so the visual follows the body transform;
+- floor: keep the static RigidBodyNode "floor"; MeshNode child with a plane
+  mesh (add `app/assets/meshes/unit_plane.gltf` — generate it the same way
+  unit_box.gltf was made, or write the OBJ by hand: two triangles);
+- sphere: REMOVE the sphere marker (no sphere mesh asset exists; writing an
+  exporter is out of scope — note it in the report);
+- main.cpp keeps: action map, scene load, camera bind, editor attach, and the
+  `next_color` action is REMOVED (materials are edited live in the inspector
+  now — delete crateMaterials_/checker procedural texture/direct draws and the
+  Space-cycle subscription).
+Verification: hierarchy shows crate/floor (+mesh children), every visible
+object is click-selectable in the viewport, gizmos attach to them, sandbox
+still runs clean.
+
+### ED-6.2 — Play must run from the CURRENT edited state (user item 2)
+**Root cause (confirmed by code read)**: `RigidBodyNode::onStart` creates the
+Jolt body from the node transform ONCE at scene load (trees start when loaded,
+even while stopped). Pre-play edits move the NODE but never the BODY
+(`onPhysicsUpdate` body→node sync only runs during steps). First play steps
+physics from the stale load-time body pose; Stop destroys the tree, the
+rebuilt tree re-creates bodies from current transforms — hence "correct only
+on the second run".
+**Fix**: one-shot node→body sync when a play session starts (and it must cover
+statics: a moved floor collider has the same staleness):
+- `RigidBodyNode::syncBodyFromNode()` — set the body pose from the current
+  node transform (needs a `PhysicsWorld::setBodyPose(id, pos, rot)` or
+  existing teleport API); guard invalid bodies/world.
+- Editor::play() (after the snapshot capture) walks the active tree and calls
+  it on every RigidBodyNode — dynamic AND static.
+Verification (debug hook, log-verified): move the crate via gizmo pre-play →
+Play → first logged sim position starts from the MOVED pose; play→edit→stop
+round trip unaffected; second-run/first-run behavior now identical.
+
+### ED-6.3 — Assets panel interaction fixes (user item 3, "dropdown for assets")
+The report is ambiguous (no repro given) — AUDIT the whole path and fix what
+is broken:
+- Browser rows: the size column uses `SameLine`+`SetCursorPosX` INSIDE a
+  TreeNode row — verify it doesn't break the row's click/hover/arrow hit
+  areas (rework to a clean two-column child or right-aligned end-item if so).
+- Verify: folder expand/collapse arrows, double-click open, Enter-open, filter
+  (typing then Enter must NOT open — WantTextInput gate), 2 Hz refresh while
+  collapsed/expanded.
+- File > "Open Project..." raises the Assets panel filtered on `.vproj` —
+  verify it actually RAISES + FOCUS + FILTERS (if the panel is docked away or
+  collapsed this looks like nothing happened; make it visible + focused).
+- "Open Recent Project" with empty recents must show a disabled "(none)"
+  placeholder, not an empty submenu.
+- Add a right-click context menu on browser rows: Open / Show in Explorer is
+  out of scope — just Open + Copy Path (clipboard via Window if trivially
+  available, else skip + note).
+Report exactly which of these were actually broken + the fixes.
+
+### ED-6.4 — Top tab-bar click switching (user item 4, first half)
+Scene tabs switch only via the Assets panel today; top-bar clicks don't
+activate. ED-5 switched activation to `IsItemClicked` on `BeginTabItem` —
+diagnose why clicks still don't activate (instrument IsItemClicked firing;
+check the bar's window/hit region, the queued `activateTab` boundary op, and
+whether `SetSelected`/script-selection suppression starves the engine-side
+activation). Fix activation so a left-click on a scene tab switches scenes;
+keep the close X + middle-click + dirty-prompt flow intact. Prove via the
+debug hook + a synthetic click (ImGui can be driven: `ImGui::SetNextWindow`
+no — use the existing hook grammar to log activation attempts; extend the
+hook with a `clicktab:N` action that synthesizes the same code path the click
+takes).
+
+### ED-6.5 — Camera: remove the Fly checkbox, scene camera is active (user items 5 + 6a)
+- DELETE the "Fly camera" checkbox from the toolbar; fly controls are ALWAYS
+  available while the viewport is hovered (existing gesture: RMB-look +
+  WASD/QE + wheel dolly — see `updateEditorCamera`).
+- Camera selection rule (replaces useEditorCamera): the preview renders from
+  the scene's CameraNode when one exists, else the editor-owned camera. Fly
+  input moves the ACTIVE (bound) camera — scene camera included (it becomes
+  dirty when moved; that is expected and visible). The editor camera inherits
+  the active camera's pose when it becomes active (existing
+  `editorCameraInitialized=false` path).
+- `useEditorCamera` becomes internal "is the editor camera currently bound"
+  state (true when no scene camera exists, and during play — see ED-8), not a
+  user toggle. Keep `setUseEditorCamera` only if still referenced; remove if
+  dead.
+Verification: no checkbox; with the sandbox camera present the preview is the
+scene camera's view; WASD+RMB moves it (hierarchy camera node follows, dirty
+dot); delete the camera → editor camera takes over seamlessly.
+
+### Owned files (ED-6)
+`engine/src/Editor/*` + `.hpp`, `engine/src/Physics/RigidBodyNode.cpp` +
+`engine/include/vlk/Physics/RigidBodyNode.hpp` (sync method),
+`engine/src/Physics/PhysicsWorld.cpp` + `.hpp` (pose API if missing),
+`app/src/main.cpp`, `app/assets/scenes/sandbox.scene`,
+`app/assets/meshes/*` (new plane asset), `tests/Ed6Tests.cpp` (headless:
+body-sync on play — create world+node, move node, sync, assert body pose).
+Do NOT touch tests/CMakeLists.txt (report the line).
+
+---
+
+## ED-7 — Script tabs move into the viewport (user item 4, second half)
+
+Scripts must NOT be top-level tabs. The Viewport window becomes a tab
+container: `[Scene] [Script: foo.lua] [Script: bar.lua]` (inner
+`BeginTabBar`), plus a "Scripts" dropdown (BeginMenu in the viewport window
+content corner or a `+` button) that lists open scripts (Selectable), a
+browsable open action (via the Assets panel), and a Close for the current
+script. The Scene tab shows the preview image + gizmos; picking/gizmo input
+is only live while the Scene tab is selected (gate `updateViewportPicking` +
+gizmo drawing + fly input on it). The top bar returns to SCENE tabs only.
+Keep: dirty dots on script tab labels, Save (Ctrl+S), close-with-unsaved
+prompt, queued boundary ops.
+Owned files: `engine/src/Editor/*` + `.hpp`. Verification: script opens into
+the viewport tab group, menu switches between scripts, scene input dead while
+a script tab is selected, tests + sandbox clean.
+
+---
+
+## ED-8 — Game view window on Play (user item 6b)
+
+When Play starts, a separate **Game window** pops up showing the scene
+camera's view; the editor viewport stays independent (its own camera view).
+Two parts:
+
+### ED-8.1 — Named views in the renderer (multi-view)
+The pass graph renders the scene ONCE with one camera UBO today. Add named
+views: each `kind: "scene"` pass may declare `"view": "game"` (default) or
+`"editor"`; each view owns a camera UBO slice + descriptor set + bound
+CameraNode. Facade: `setCamera(node)` binds the GAME view; new
+`setEditorCamera(node)` binds the editor view. Default pipeline (no JSON
+change): single "game" view — the editor preview keeps rendering it (with
+whatever camera is bound), so nothing else breaks. With a second target
+("game_color") + a second scene pass declared in
+`app/assets/render_pipeline.json`, the scene renders TWICE per frame (game
+view → game_color; editor view → scene_color). Post pass inputs unchanged
+(swapchain still composites the editor view).
+- During play: editor viewport = editor camera view; game target = scene
+  camera view. Stopped: preview = active camera (ED-6.5 rule) bound to BOTH
+  the editor and game views (game window hidden when stopped anyway) —
+  simplest: when stopped, the game view binds the same active camera.
+- No scene camera: game view falls back to the editor camera (the Game
+  window mirrors the editor view; document in the window).
+
+### ED-8.2 — The Game window (ImGui multi-viewport)
+Enable `ImGuiConfigFlags_ViewportsEnable` (+ the platform window-attach
+flags) in the editor's ImGui init and verify the vendored 1.93.1
+imgui_impl_glfw + imgui_impl_vulkan support the multi-viewport platform
+pipeline with the existing renderer init (the Vulkan backend manages
+per-viewport swapchains when given the render-pass/device info — check the
+backend headers; the render loop must call the platform_NEWFRAME for
+viewports and RenderDrawData per viewport as the backend requires).
+On Play: `ImGui::Begin("Game")` positioned OUTSIDE the main window bounds
+(right of it) so the viewport system materializes it as a real OS window;
+content = the game_color view via ImGui_ImplVulkan_AddTexture (letterboxed,
+ED-4 preview pattern). On Stop: window closes. If multi-viewport proves
+unusable with this renderer (validation errors / backend gaps), FALL BACK to
+an in-editor undockable-by-default Game panel docked next to the viewport and
+document the fallback + reason in the report.
+Owned files: `engine/src/Render/*` + internal Vulkan units (surgical, views),
+`engine/src/Editor/*` (window + camera routing), `app/assets/render_pipeline.json`,
+`engine/include/vlk/Render/Renderer.hpp` (setEditorCamera only).
+Verification: play → game window pops out (screenshot), editor viewport keeps
+orbiting independently, zero VUIDs incl. the second view, resize tolerable
+(letterbox), stop → window closes, 149+ tests green.
+
+---
+
+## ED-9 — Editor icon placeholders (user item 7)
+
+A hot-swappable icon set for editor UI elements, rendered as images when
+available, text-glyph fallback otherwise:
+- Manifest `app/assets/editor/icons.json` (serializer/JSON): semantic name →
+  asset-relative PNG path + display size. Names: `play`, `pause`, `stop`,
+  `folder`, `folder_open`, `file_scene`, `file_lua`, `file_texture`,
+  `file_mesh`, `file_audio`, `file_font`, `file_project`, `file`, `camera`,
+  `mesh`, `save`, `refresh`. Ship SIMPLE PLACEHOLDER PNGs (16x16 or 24x24
+  solid-color shapes — generate programmatically once into the asset dir) so
+  replacement is a file overwrite (hot swap; a "Reload Icons" action in Help
+  re-reads the manifest + textures).
+- Editor IconCache in `engine/src/Editor/` (ImGui/Vulkan in the .cpp only):
+  name → {descriptor set, epoch} using `Renderer::getTextureView` (ED-4
+  pattern: epoch-invalidated re-wrap; missing file → text fallback).
+- Apply: transport toolbar buttons (icon + tooltip), browser rows (replaces
+  `[D]`/`[F]`), script/scene tab labels can't take images inline (ImGui
+  limits) — leave tabs as text, mesh info panel, viewport Scripts menu (ED-7).
+Owned files: `engine/src/Editor/*` + `.hpp`, `app/assets/editor/*` (new).
+Tests: manifest load/fallback logic headless (`tests/Ed9Tests.cpp`).
+Verification: icons render in the toolbar + browser; overwrite a placeholder
+PNG + Reload Icons → new image appears; delete a PNG → text fallback; zero
+VUIDs; tests green.
+
+---
+
+## Second-wave execution order
+
+```
+ED-6 (bug-fix batch)  →  ED-7 (script tabs in viewport)  →  ED-8 (game window)  →  ED-9 (icons)
+```
+ED-6 first (correctness), ED-8 is the heaviest (renderer multi-view), ED-9 is
+cosmetic and lands last.
