@@ -3,6 +3,7 @@
 #include "vlk/Core/Assert.hpp"
 #include "vlk/Core/FileSystem.hpp"
 #include "vlk/Core/Log.hpp"
+#include "vlk/Editor/AssetBrowser.hpp"
 #include "vlk/Editor/PlaySnapshot.hpp"
 #include "vlk/Editor/ViewportPicking.hpp"
 #include "vlk/Node/Node.hpp"
@@ -22,6 +23,11 @@
 #include <imgui_internal.h>
 #include <backends/imgui_impl_glfw.h>
 #include <backends/imgui_impl_vulkan.h>
+
+// Image header reads for the texture preview (dimensions only — the GPU
+// upload goes through Renderer::getTextureView; the implementation TU is
+// ResourceRegistry.cpp, this include is declarations-only).
+#include <stb_image.h>
 
 // ImGuizmo (compiled into the vlk_imgui static target). Relative include: the
 // vendored source directory is not on the engine's include path.
@@ -132,6 +138,50 @@ CameraNode* findCamera(Node* root) {
             return found;
     }
     return nullptr;
+}
+
+// -- Asset browser (ED-4) --------------------------------------------------------
+
+/// Human-readable file size for the browser rows ("8 B", "1.2 KB", ...).
+std::string formatSizeBytes(std::uintmax_t bytes) {
+    char text[32] = "";
+    if (bytes < 1024)
+        std::snprintf(text, sizeof(text), "%llu B", static_cast<unsigned long long>(bytes));
+    else if (bytes < 1024ull * 1024)
+        std::snprintf(text, sizeof(text), "%.1f KB",
+                      static_cast<double>(bytes) / 1024.0);
+    else
+        std::snprintf(text, sizeof(text), "%.1f MB",
+                      static_cast<double>(bytes) / (1024.0 * 1024.0));
+    return text;
+}
+
+/// ImGui InputText resize callback for std::string-backed buffers (the
+/// imgui_demo.cpp pattern): the widget grows the script buffer through this
+/// callback instead of a fixed-capacity char array.
+int scriptBufferResizeCallback(ImGuiInputTextCallbackData* data) {
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+        auto* buffer = static_cast<std::string*>(data->UserData);
+        buffer->resize(static_cast<size_t>(data->BufTextLen));
+        data->Buf = buffer->data();
+    }
+    return 0;
+}
+
+/// Unescapes "\\n" sequences in the browser debug hook's edit step (script
+/// content is provided on the command line as a single token).
+std::string unescapeNewlines(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\\' && i + 1 < text.size() && text[i + 1] == 'n') {
+            out.push_back('\n');
+            ++i;
+        } else {
+            out.push_back(text[i]);
+        }
+    }
+    return out;
 }
 
 // -- Viewport picking (ED-1) ----------------------------------------------------
@@ -464,6 +514,100 @@ struct Editor::Impl {
     size_t tabDebugCursor = 0;
     uint64_t tabDebugDueFrame = 0; // first editor frame the next step may run on
     std::vector<TabDebugStep> tabDebugSteps;
+
+    // -- Asset browser (ED-4) ----------------------------------------------------
+    AssetBrowser browser;
+    bool browserRooted = false;   // lazily pointed at Paths::base()/assets/
+    char browserFilter[128] = ""; // filter text box state
+    /// relPath of the last-clicked row (Enter opens it).
+    std::string browserSelectedRow;
+    bool showBrowser = true;
+
+    // -- Script tabs (ED-4) --------------------------------------------------------
+    /// Script edit tabs share the TOP TAB BAR with the scene tabs (ED-4
+    /// decision, drawn after them) but live in the Editor, not the
+    /// SceneManager: they hold a text buffer + a file path, never a scene
+    /// tree, so selecting one does not touch the scene attachment/undo/play
+    /// machinery. The editing surface is the "Script Editor" window (docked
+    /// with the Viewport); the buffer shown there belongs to the ACTIVE
+    /// script tab (activeScriptId).
+    struct ScriptTab {
+        std::filesystem::path path; // absolute source file
+        std::string buffer;         // editable text (CallbackResize-backed)
+        bool dirty = false;
+        uint64_t id = 0;            // stable id (prompt + pending closes)
+    };
+    std::vector<ScriptTab> scriptTabs;
+    /// The selected script tab; -1 while the tab bar selects a scene row.
+    int64_t activeScriptId = -1;
+    /// Which script tab the Script Editor last auto-focused (-1 = none) —
+    /// the Viewport/Script Editor focus handoff fires on changes only.
+    int64_t lastFocusedScriptId = -1;
+    uint64_t nextScriptId = 1;
+    /// Queued script closes (requested mid-tab-bar-iteration; applied at the
+    /// frame boundary by applyPendingScriptOps).
+    struct ScriptOp {
+        enum class Kind { Close };
+        Kind kind = Kind::Close;
+        uint64_t id = 0;
+    };
+    std::vector<ScriptOp> pendingScriptOps;
+    /// The shared unsaved-changes prompt's tab kind (scene or script).
+    bool closePromptIsScript = false;
+
+    ScriptTab* activeScriptTab() {
+        if (activeScriptId < 0)
+            return nullptr;
+        for (ScriptTab& tab : scriptTabs)
+            if (static_cast<int64_t>(tab.id) == activeScriptId)
+                return &tab;
+        return nullptr;
+    }
+
+    // -- Texture preview popup (ED-4) ------------------------------------------------
+    /// The double-clicked image asset, resolved through
+    /// Renderer::getTextureView and wrapped into an ImGui descriptor set
+    /// (cached per view + texture epoch — the same invalidation rule as the
+    /// viewport preview).
+    struct TexturePreview {
+        std::string assetPath; // browser-relative path being previewed
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        void* imageView = nullptr;
+        uint32_t generation = 0;
+        uint32_t pixelWidth = 0;  // image header (stbi_info) — caption + aspect
+        uint32_t pixelHeight = 0;
+        bool headerFailed = false;
+    };
+    TexturePreview texturePreview;
+    /// Set by the browser panel / debug hook; drawTexturePreview() (host
+    /// window scope) opens the popup — popups must be opened in the same
+    /// scope that begins them (the "Save Scene As" pattern).
+    std::string pendingTexturePreviewPath;
+
+    // -- Mesh info popup (ED-4) -----------------------------------------------------
+    struct MeshInfoPopup {
+        std::string assetPath;
+        size_t vertexCount = 0;
+        size_t indexCount = 0;
+        std::uintmax_t fileBytes = 0;
+        bool parsed = false;
+        bool failed = false;
+    };
+    MeshInfoPopup meshInfo;
+    std::string pendingMeshInfoPath;
+
+    // -- Browser debug hook (ED-4 verification; inert without the env var) --------
+    struct BrowserDebugStep {
+        enum class Kind { Wait, List, Filter, Refresh, Open, Scenes, Scripts, Edit, Save, Texture, Quit };
+        Kind kind = Kind::Wait;
+        uint64_t frames = 0; // Wait: frames to hold
+        std::string text;    // Filter/Open/Edit/Texture: argument
+    };
+    uint64_t browserDebugFrame = 0;
+    bool browserDebugParsed = false;
+    size_t browserDebugCursor = 0;
+    uint64_t browserDebugDueFrame = 0; // first editor frame the next step may run on
+    std::vector<BrowserDebugStep> browserDebugSteps;
 
     /// In-flight transform edit: opened at drag start / widget activation,
     /// committed into history when the interaction ends. One at a time.
@@ -839,6 +983,17 @@ void Editor::shutdown() {
     impl.playDebugCursor = 0;
     impl.tabDebugSteps.clear();
     impl.tabDebugCursor = 0;
+    // ED-4: script tabs + browser + preview popups hold no GPU state of
+    // their own (the descriptor sets below do).
+    impl.scriptTabs.clear();
+    impl.activeScriptId = -1;
+    impl.lastFocusedScriptId = -1;
+    impl.pendingScriptOps.clear();
+    impl.closePromptIsScript = false;
+    impl.pendingTexturePreviewPath.clear();
+    impl.pendingMeshInfoPath.clear();
+    impl.browserDebugSteps.clear();
+    impl.browserDebugCursor = 0;
     impl.editPending = false;
     impl.editPendingNode = nullptr;
     impl.gizmoDragging = false;
@@ -847,11 +1002,15 @@ void Editor::shutdown() {
     if (!impl.initialized)
         return;
 
-    // The preview descriptor set goes back to ImGui's own pool before the
-    // backend tears it down.
+    // The preview descriptor sets go back to ImGui's own pool before the
+    // backend tears them down (viewport preview + texture preview).
     if (impl.preview.set != VK_NULL_HANDLE) {
         ImGui_ImplVulkan_RemoveTexture(impl.preview.set);
         impl.preview = {};
+    }
+    if (impl.texturePreview.set != VK_NULL_HANDLE) {
+        ImGui_ImplVulkan_RemoveTexture(impl.texturePreview.set);
+        impl.texturePreview = {};
     }
 
     // The last submitted frames may still reference ImGui's GPU objects
@@ -1088,6 +1247,10 @@ void Editor::applyPendingNodeDestruction() {
     // tabs while playing stops FIRST (the restore above ran), then the
     // switch suspends the restored tab.
     applyPendingTabOps();
+    // Script tab closes (ED-4): string state only (no GPU resources), but
+    // applied at the same boundary — the top tab bar is mid-iteration when
+    // the close is requested.
+    applyPendingScriptOps();
     if (impl.pendingOps.empty()) {
         rebindDanglingCamera();
         return;
@@ -1298,11 +1461,26 @@ void Editor::render(CommandBuffer* cmd) {
             impl.redo();
     }
 
+    // ED-4: Ctrl+S saves the ACTIVE SCRIPT TAB (scenes save through File ->
+    // Save Scene). Deliberately OUTSIDE the WantTextInput gate above — the
+    // user is usually typing in the script buffer when saving, and ImGui has
+    // no Ctrl+S binding of its own, so the chord reaches this check.
+    if (ImGui::IsKeyChordPressed(ImGuiMod_Ctrl | ImGuiKey_S)) {
+        for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+            if (static_cast<int64_t>(impl.scriptTabs[index].id) == impl.activeScriptId) {
+                saveScriptTab(index);
+                break;
+            }
+        }
+    }
+
     drawMainWindow();
     drawHierarchyPanel();
     drawInspectorPanel();
     drawViewportPanel();
     drawStatsPanel();
+    drawBrowserPanel();      // ED-4: bottom-left asset browser
+    drawScriptEditorPanel(); // ED-4: active script tab's editing surface
 
     ImGui::Render();
 
@@ -1337,6 +1515,22 @@ void Editor::drawMainWindow() {
     // match the modal's scope below.
     updateTabDebugHook();
 
+    // ED-4 verification hook (inert without VLK_EDITOR_BROWSER_DEBUG):
+    // browser listing/filter + double-click equivalents + script editing/
+    // saving. Same scope rules as the tab hook (the texture preview / mesh
+    // info popups it requests are opened below, in this window's scope).
+    updateBrowserDebugHook();
+
+    // ED-4 focus handoff between the Script Editor and the Viewport (they
+    // share the center dock node as tabs): a newly selected script raises
+    // the editor surface, falling back to the scene tabs raises the
+    // Viewport. Fires on CHANGES only — the user's own dock focus is not
+    // fought.
+    if (impl.activeScriptId != impl.lastFocusedScriptId) {
+        ImGui::SetWindowFocus(impl.activeScriptId >= 0 ? "Script Editor" : "Viewport");
+        impl.lastFocusedScriptId = impl.activeScriptId;
+    }
+
     Node* scene = SceneManager::get().currentScene();
     const std::filesystem::path scenePath = SceneManager::get().currentScenePath();
     bool openSaveAs = false;
@@ -1370,6 +1564,7 @@ void Editor::drawMainWindow() {
         }
         if (ImGui::BeginMenu("View")) {
             ImGui::MenuItem("Hierarchy", nullptr, &impl.showHierarchy);
+            ImGui::MenuItem("Assets", nullptr, &impl.showBrowser);
             ImGui::MenuItem("Inspector", nullptr, &impl.showInspector);
             ImGui::MenuItem("Stats", nullptr, &impl.showStats);
             ImGui::EndMenu();
@@ -1430,8 +1625,14 @@ void Editor::drawMainWindow() {
         ImGui::EndPopup();
     }
 
-    // Unsaved-changes prompt (ED-3): a dirty tab's close request lands here.
+    // Unsaved-changes prompt (ED-3 scenes, ED-4 scripts): a dirty tab's
+    // close request lands here.
     drawClosePromptModal();
+
+    // ED-4 popups (opened in the host window's scope — see pendingTexture-
+    // PreviewPath/pendingMeshInfoPath): texture thumbnail + read-only mesh info.
+    drawTexturePreview();
+    drawMeshInfo();
 
     const ImGuiID dockspaceId = ImGui::GetID("ValkronEditorDockSpace");
     buildDefaultDockLayout(dockspaceId, viewport->WorkSize.x, viewport->WorkSize.y);
@@ -1439,9 +1640,10 @@ void Editor::drawMainWindow() {
     ImGui::End();
 }
 
-/// Installs the initial dock layout (left: hierarchy, right: inspector,
-/// center: viewport, bottom: stats) unless a layout already exists (imgui.ini
-/// persistence or the user's own arrangement).
+/// Installs the initial dock layout (left: hierarchy over the asset browser,
+/// right: inspector, center: viewport + script editor, bottom: stats) unless
+/// a layout already exists (imgui.ini persistence or the user's own
+/// arrangement).
 void Editor::buildDefaultDockLayout(uint32_t dockspaceId, float width, float height) {
     if (ImGui::DockBuilderGetNode(dockspaceId) != nullptr)
         return;
@@ -1451,15 +1653,23 @@ void Editor::buildDefaultDockLayout(uint32_t dockspaceId, float width, float hei
     ImGui::DockBuilderSetNodeSize(dockspaceId, ImVec2(width, height));
 
     ImGuiID left = 0;
+    ImGuiID leftBottom = 0;
     ImGuiID right = 0;
     ImGuiID bottom = 0;
     ImGuiID center = 0;
     ImGui::DockBuilderSplitNode(dockspaceId, ImGuiDir_Left, 0.20f, &left, &center);
+    // ED-4: the asset browser lives BELOW the hierarchy (bottom-left).
+    ImGui::DockBuilderSplitNode(left, ImGuiDir_Down, 0.35f, &leftBottom, &left);
     ImGui::DockBuilderSplitNode(center, ImGuiDir_Right, 0.26f, &right, &center);
     ImGui::DockBuilderSplitNode(center, ImGuiDir_Down, 0.22f, &bottom, &center);
     ImGui::DockBuilderDockWindow("Hierarchy", left);
+    ImGui::DockBuilderDockWindow("Assets", leftBottom);
     ImGui::DockBuilderDockWindow("Inspector", right);
     ImGui::DockBuilderDockWindow("Viewport", center);
+    // ED-4: the script editing surface shares the Viewport's dock node (one
+    // tabbed region — a selected script tab raises the Script Editor, a
+    // scene tab the Viewport; see the focus handoff in drawMainWindow).
+    ImGui::DockBuilderDockWindow("Script Editor", center);
     ImGui::DockBuilderDockWindow("Stats", bottom);
     ImGui::DockBuilderFinish(dockspaceId);
 }
@@ -1468,21 +1678,29 @@ void Editor::buildDefaultDockLayout(uint32_t dockspaceId, float width, float hei
 // Panels — scene tabs (ED-3)
 // ---------------------------------------------------------------------------
 
-/// The tab bar row at the top of the host window: one tab per open scene.
-/// Tab labels stay STABLE across frames (ImGui identifies tab items by their
-/// label hash — a label that changes with the dirty state would re-hash and
-/// scramble the bar); the unsaved dot is ImGui's built-in
-/// ImGuiTabItemFlags_UnsavedDocument marker (drawn, no glyph needed). X /
-/// middle-click set *p_open = false for one frame → the close is requested.
+/// The tab bar row at the top of the host window: one tab per open scene,
+/// followed by one tab per open SCRIPT (ED-4). Tab labels stay STABLE across
+/// frames (ImGui identifies tab items by their label hash — a label that
+/// changes with the dirty state would re-hash and scramble the bar); the
+/// unsaved dot is ImGui's built-in ImGuiTabItemFlags_UnsavedDocument marker
+/// (drawn, no glyph needed). X / middle-click set *p_open = false for one
+/// frame → the close is requested then. The two tab kinds share the bar but
+/// live in different models: scene tabs are the SceneManager's (ED-3),
+/// script tabs the Editor's own (they select an editing surface, never a
+/// scene attachment).
 void Editor::drawSceneTabBar() {
     Impl& impl = *impl_;
     SceneManager& scenes = SceneManager::get();
-    if (scenes.tabCount() == 0)
+    const int sceneCount = scenes.tabCount();
+    if (sceneCount == 0 && impl.scriptTabs.empty())
         return;
 
+    /// COMBINED selection index: [0, sceneCount) = scene tab, sceneCount + i
+    /// = script tab i, -1 = nothing.
     int uiSelected = -1;
     if (ImGui::BeginTabBar("SceneTabs", ImGuiTabBarFlags_None)) {
-        for (int index = 0; index < scenes.tabCount(); ++index) {
+        const bool scriptSelected = impl.activeScriptId >= 0;
+        for (int index = 0; index < sceneCount; ++index) {
             const SceneTab* tab = scenes.tab(index);
             if (!tab)
                 continue;
@@ -1495,8 +1713,10 @@ void Editor::drawSceneTabBar() {
                 flags |= ImGuiTabItemFlags_UnsavedDocument;
             // Follow out-of-band activations (tests / verification hook /
             // future code paths): ImGui's selection would otherwise stick
-            // to the last clicked tab and immediately switch back.
-            if (index == scenes.activeIndex())
+            // to the last clicked tab and immediately switch back. Not
+            // forced while a script tab is selected (it would fight the
+            // script selection every frame).
+            if (index == scenes.activeIndex() && !scriptSelected)
                 flags |= ImGuiTabItemFlags_SetSelected;
             // The X button / middle-click flip *p_open to false for one
             // frame — the close is requested then (queued to the boundary).
@@ -1512,24 +1732,57 @@ void Editor::drawSceneTabBar() {
             if (!open)
                 requestCloseTab(index); // X button or middle-click
         }
+        // Script tabs (ED-4), after the scene tabs: file name as the label,
+        // same unsaved-dot + close-prompt semantics as scenes.
+        for (size_t scriptIndex = 0; scriptIndex < impl.scriptTabs.size(); ++scriptIndex) {
+            const Impl::ScriptTab& script = impl.scriptTabs[scriptIndex];
+            ImGuiTabItemFlags flags = ImGuiTabItemFlags_None;
+            if (script.dirty)
+                flags |= ImGuiTabItemFlags_UnsavedDocument;
+            if (static_cast<int64_t>(script.id) == impl.activeScriptId)
+                flags |= ImGuiTabItemFlags_SetSelected;
+            bool open = true;
+            const std::string label = script.path.filename().string();
+            const bool selected = ImGui::BeginTabItem(label.c_str(), &open, flags);
+            if (selected) {
+                uiSelected = sceneCount + static_cast<int>(scriptIndex);
+                ImGui::EndTabItem();
+            }
+            if (!open)
+                requestCloseScriptTab(scriptIndex); // X button or middle-click
+        }
         ImGui::EndTabBar();
     }
 
-    // Click-to-activate: a switch intent is the SELECTED TAB CHANGING in the
-    // tab bar while differing from the SceneManager's active tab. (Comparing
-    // the raw selection against the active tab every frame is wrong: ImGui's
-    // selection lags a frame behind out-of-band activations — it would
-    // immediately switch back. SetSelected above re-aligns ImGui within a
-    // frame or two, and only a CHANGE of selection is a user click.)
-    if (uiSelected >= 0 && uiSelected != scenes.activeIndex() &&
-        uiSelected != impl.lastUiSelectedTab)
-        activateTab(uiSelected);
+    // Click-to-activate (combined): a switch intent is the SELECTED TAB
+    // CHANGING in the tab bar. (Comparing the raw selection against the
+    // active tab every frame is wrong: ImGui's selection lags a frame behind
+    // out-of-band activations — it would immediately switch back.
+    // SetSelected above re-aligns ImGui within a frame or two, and only a
+    // CHANGE of selection is a user click.)
+    if (uiSelected != impl.lastUiSelectedTab && uiSelected >= 0) {
+        if (uiSelected < sceneCount) {
+            // A scene tab got selected (possibly by clicking away from a
+            // script tab): the script selection yields, the scene activates
+            // only when it is not already the active one.
+            impl.activeScriptId = -1;
+            if (uiSelected != scenes.activeIndex())
+                activateTab(uiSelected);
+        } else {
+            // A script tab got selected: editing-surface switch only — no
+            // scene state changes.
+            const size_t scriptIndex = static_cast<size_t>(uiSelected - sceneCount);
+            if (scriptIndex < impl.scriptTabs.size())
+                impl.activeScriptId = static_cast<int64_t>(impl.scriptTabs[scriptIndex].id);
+        }
+    }
     impl.lastUiSelectedTab = uiSelected;
 }
 
 /// Save / Don't Save / Cancel for the tab pending a close (opened by
-/// requestCloseTab on a dirty tab; shared with the verification hook via
-/// resolveClosePrompt).
+/// requestCloseTab / requestCloseScriptTab on a dirty tab; shared with the
+/// verification hook via resolveClosePrompt). ED-4: script tabs share the
+/// prompt (closePromptIsScript decides which model the answer applies to).
 void Editor::drawClosePromptModal() {
     Impl& impl = *impl_;
     if (!ImGui::BeginPopupModal("Unsaved Scene", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
@@ -1543,7 +1796,7 @@ void Editor::drawClosePromptModal() {
         return;
     }
 
-    ImGui::Text("Scene '%s' has unsaved changes.", impl.closePromptTitle.c_str());
+    ImGui::Text("'%s' has unsaved changes.", impl.closePromptTitle.c_str());
     ImGui::Spacing();
 
     if (ImGui::Button("Save", ImVec2(120.0f, 0.0f))) {
@@ -1611,17 +1864,44 @@ void Editor::saveTabScene(int index) {
 }
 
 /// Resolves the unsaved-changes prompt: Save (write, then close),
-/// Don't Save (close, discard), Cancel (abort).
+/// Don't Save (close, discard), Cancel (abort). ED-4: the prompt is shared
+/// by scene tabs and script tabs (closePromptIsScript).
 void Editor::resolveClosePrompt(int choice) {
     Impl& impl = *impl_;
     if (impl.closePromptTabId < 0)
         return;
 
     const uint64_t tabId = static_cast<uint64_t>(impl.closePromptTabId);
-    const int index = SceneManager::get().indexOfTabId(tabId);
+    const bool isScript = impl.closePromptIsScript;
     const std::string title = std::move(impl.closePromptTitle);
     impl.closePromptTitle.clear();
     impl.closePromptTabId = -1;
+    impl.closePromptIsScript = false;
+
+    if (isScript) {
+        for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+            if (impl.scriptTabs[index].id != tabId)
+                continue;
+            switch (choice) {
+                case 0: // Save
+                    saveScriptTab(index);
+                    queueScriptClose(index);
+                    VLK_LOG_INFO("Editor: prompt for script '{}': saved, closing", title);
+                    break;
+                case 1: // Don't Save
+                    queueScriptClose(index);
+                    VLK_LOG_INFO("Editor: prompt for script '{}': discarded, closing", title);
+                    break;
+                default: // Cancel
+                    VLK_LOG_INFO("Editor: prompt for script '{}': cancelled", title);
+                    break;
+            }
+            return;
+        }
+        return; // the script tab went away meanwhile
+    }
+
+    const int index = SceneManager::get().indexOfTabId(tabId);
     if (index < 0)
         return;
 
@@ -2910,6 +3190,620 @@ void Editor::updateTabDebugHook() {
                 break;
         }
         ++impl.tabDebugCursor;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panels — asset browser + script tabs (ED-4)
+// ---------------------------------------------------------------------------
+
+/// Lazily points the browser at the app's asset directory (first use; the
+/// application initializes Paths before the editor renders).
+void Editor::ensureBrowserRoot() {
+    Impl& impl = *impl_;
+    if (impl.browserRooted)
+        return;
+    impl.browserRooted = true;
+    const std::filesystem::path root = fs::Paths::base() / "assets";
+    impl.browser.setRoot(root);
+    VLK_LOG_INFO("Editor: asset browser rooted at '{}'", root.string());
+}
+
+void Editor::openBrowserEntry(const BrowserRow& row) {
+    Impl& impl = *impl_;
+    if (row.isDirectory)
+        return;
+    const AssetBrowser::FileAction action = AssetBrowser::actionFor(row.path);
+    switch (action) {
+        case AssetBrowser::FileAction::OpenScene: {
+            SceneManager& scenes = SceneManager::get();
+            const int index = scenes.openScene(row.path);
+            if (index >= 0) {
+                VLK_LOG_INFO("Editor: browser opened scene '{}' as tab {}", row.relPath,
+                             index);
+                activateTab(index); // queued to the frame boundary (ED-3 model)
+            } else {
+                VLK_LOG_ERROR("Editor: browser could not open scene '{}'", row.relPath);
+            }
+            break;
+        }
+        case AssetBrowser::FileAction::EditScript:
+            openScriptTab(row.path);
+            break;
+        case AssetBrowser::FileAction::PreviewTexture:
+            // Opened in the host window's scope by drawTexturePreview() (the
+            // "Save Scene As" pattern — popup scope must match).
+            impl.pendingTexturePreviewPath = row.relPath;
+            break;
+        case AssetBrowser::FileAction::MeshInfo:
+            impl.pendingMeshInfoPath = row.relPath;
+            break;
+        case AssetBrowser::FileAction::None:
+            VLK_LOG_INFO("Editor: browser: no action for '{}'", row.relPath);
+            break;
+    }
+}
+
+void Editor::drawBrowserPanel() {
+    Impl& impl = *impl_;
+    if (!impl.showBrowser)
+        return;
+    ensureBrowserRoot();
+
+    ImGui::SetNextWindowSize(ImVec2(280.0f, 260.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Assets");
+
+    // Filter box + Refresh button.
+    const float refreshWidth = 72.0f;
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - refreshWidth -
+                            ImGui::GetStyle().ItemSpacing.x);
+    if (ImGui::InputText("##filter", impl.browserFilter, sizeof(impl.browserFilter)))
+        impl.browser.setFilter(impl.browserFilter);
+    ImGui::SameLine();
+    if (ImGui::Button("Refresh", ImVec2(refreshWidth, 0.0f)))
+        impl.browser.refresh();
+
+    // Auto-refresh (2 Hz mtime poll): the LISTING follows the directory
+    // state (names/sizes/rows); no asset hot-reload promises.
+    impl.browser.tick(ImGui::GetIO().DeltaTime);
+
+    if (ImGui::BeginChild("##rows", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None)) {
+        const std::vector<BrowserRow>& rows = impl.browser.rows();
+        if (rows.empty()) {
+            if (impl.browser.filter().empty())
+                ImGui::TextDisabled("No assets under the browser root");
+            else
+                ImGui::TextDisabled("No matches for '%s'", impl.browser.filter().c_str());
+        }
+        const float sizeColumnX = ImGui::GetWindowWidth() - 76.0f;
+        for (const BrowserRow& row : rows) {
+            ImGui::PushID(row.relPath.c_str());
+            ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_OpenOnArrow |
+                                       ImGuiTreeNodeFlags_SpanFullWidth;
+            if (row.isDirectory) {
+                flags |= ImGuiTreeNodeFlags_DefaultOpen; // small trees: expanded
+            } else {
+                flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+            }
+            const std::string label =
+                std::format("{} {}", row.isDirectory ? "[D]" : "[F]", row.name);
+            const bool opened = ImGui::TreeNodeEx("##row", flags, "%s", label.c_str());
+
+            // Click selects (Enter opens the selection), double-click opens.
+            if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+                impl.browserSelectedRow = row.relPath;
+            if (!row.isDirectory && ImGui::IsItemHovered() &&
+                ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                openBrowserEntry(row);
+
+            // Size column (files only).
+            if (!row.isDirectory) {
+                ImGui::SameLine();
+                ImGui::SetCursorPosX(sizeColumnX);
+                ImGui::TextDisabled("%s", formatSizeBytes(row.sizeBytes).c_str());
+            }
+
+            if (row.isDirectory && opened)
+                ImGui::TreePop();
+            ImGui::PopID();
+        }
+
+        // Enter opens the selected row (double-click equivalent) — but not
+        // while a text field owns the keyboard (typing Enter in the filter
+        // box is not an open action).
+        if (ImGui::IsKeyPressed(ImGuiKey_Enter) && !ImGui::GetIO().WantTextInput &&
+            !impl.browserSelectedRow.empty()) {
+            for (const BrowserRow& row : rows) {
+                if (row.relPath == impl.browserSelectedRow) {
+                    openBrowserEntry(row);
+                    break;
+                }
+            }
+        }
+    }
+    ImGui::EndChild();
+    ImGui::End();
+}
+
+// -- Script tabs -----------------------------------------------------------------
+
+int Editor::openScriptTab(const std::filesystem::path& path) {
+    Impl& impl = *impl_;
+    // Focus the existing tab for this file (opening twice focuses once).
+    const std::filesystem::path normalized = path.lexically_normal();
+    for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+        if (impl.scriptTabs[index].path.lexically_normal() == normalized) {
+            impl.activeScriptId = static_cast<int64_t>(impl.scriptTabs[index].id);
+            VLK_LOG_INFO("Editor: script tab focused: '{}'", path.string());
+            return static_cast<int>(index);
+        }
+    }
+    std::string content;
+    if (!AssetBrowser::readScriptFile(path, content))
+        return -1; // logged by the helper
+    Impl::ScriptTab tab;
+    tab.path = path;
+    tab.buffer = std::move(content);
+    tab.id = impl.nextScriptId++;
+    const int index = static_cast<int>(impl.scriptTabs.size());
+    impl.scriptTabs.push_back(std::move(tab));
+    impl.activeScriptId = static_cast<int64_t>(impl.scriptTabs[static_cast<size_t>(index)].id);
+    VLK_LOG_INFO("Editor: script tab opened: '{}' ({} bytes)", path.string(),
+                 impl.scriptTabs[static_cast<size_t>(index)].buffer.size());
+    return index;
+}
+
+void Editor::saveScriptTab(size_t index) {
+    Impl& impl = *impl_;
+    if (index >= impl.scriptTabs.size())
+        return;
+    Impl::ScriptTab& script = impl.scriptTabs[index];
+    // AssetBrowser::writeScriptFile is the test-covered save path (the
+    // Ed4Tests round trip uses it directly).
+    if (AssetBrowser::writeScriptFile(script.path, script.buffer)) {
+        script.dirty = false;
+        VLK_LOG_INFO("Editor: script saved to '{}' ({} bytes)", script.path.string(),
+                     script.buffer.size());
+        // NOTE (ED-4 scope): saving does NOT hot-reload running LuaScripts —
+        // script instances re-read their source on scene reload/play.
+    } else {
+        VLK_LOG_ERROR("Editor: failed to write script file '{}'", script.path.string());
+    }
+}
+
+void Editor::requestCloseScriptTab(size_t index) {
+    Impl& impl = *impl_;
+    if (index >= impl.scriptTabs.size())
+        return;
+    Impl::ScriptTab& script = impl.scriptTabs[index];
+
+    // Unsaved changes: the shared prompt (Save / Don't Save / Cancel), same
+    // as scene tabs. Headless (no editor UI) there is no prompt — close.
+    if (script.dirty && impl.initialized) {
+        impl.closePromptTabId = static_cast<int64_t>(script.id);
+        impl.closePromptIsScript = true;
+        impl.closePromptTitle = script.path.filename().string();
+        // Host-window scope: the modal is begun in drawMainWindow.
+        ImGui::OpenPopup("Unsaved Scene");
+        VLK_LOG_INFO("Editor: close requested for unsaved script tab '{}' — prompting",
+                     impl.closePromptTitle);
+        return;
+    }
+    queueScriptClose(index);
+}
+
+void Editor::queueScriptClose(size_t index) {
+    Impl& impl = *impl_;
+    if (index >= impl.scriptTabs.size())
+        return;
+    impl.pendingScriptOps.push_back({Impl::ScriptOp::Kind::Close, impl.scriptTabs[index].id});
+}
+
+/// Queued script closes (applied at the frame boundary — the top tab bar is
+/// mid-iteration when the close is requested). Pure string state: nothing
+/// GPU-side, unlike the scene-tab closes.
+void Editor::applyPendingScriptOps() {
+    Impl& impl = *impl_;
+    if (impl.pendingScriptOps.empty())
+        return;
+    for (const Impl::ScriptOp& op : impl.pendingScriptOps) {
+        if (op.kind != Impl::ScriptOp::Kind::Close)
+            continue;
+        const auto it = std::find_if(impl.scriptTabs.begin(), impl.scriptTabs.end(),
+                                     [op](const Impl::ScriptTab& tab) {
+                                         return tab.id == op.id;
+                                     });
+        if (it == impl.scriptTabs.end())
+            continue; // already gone
+        const std::string name = it->path.filename().string();
+        impl.scriptTabs.erase(it);
+        VLK_LOG_INFO("Editor: script tab closed ('{}')", name);
+    }
+    impl.pendingScriptOps.clear();
+}
+
+void Editor::drawScriptEditorPanel() {
+    Impl& impl = *impl_;
+    if (impl.scriptTabs.empty())
+        return;
+
+    ImGui::SetNextWindowSize(ImVec2(560.0f, 480.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Script Editor");
+
+    Impl::ScriptTab* script = impl.activeScriptTab();
+    if (script == nullptr) {
+        ImGui::TextDisabled("No script tab selected — double-click a .lua file in the "
+                            "Assets browser.");
+        ImGui::End();
+        return;
+    }
+
+    // Header row: source file + Save + state.
+    ImGui::TextDisabled("%s", script->path.string().c_str());
+    ImGui::SameLine();
+    if (ImGui::Button("Save")) {
+        for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+            if (static_cast<int64_t>(impl.scriptTabs[index].id) == impl.activeScriptId) {
+                saveScriptTab(index);
+                break;
+            }
+        }
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", script->dirty ? "unsaved changes" : "saved");
+    // Scope note: plain text this milestone (monospace bake + syntax
+    // highlighting are future work); saving does not hot-reload scripts.
+    ImGui::TextDisabled("plain text · monospace bake: future work · saving does not "
+                        "hot-reload running LuaScripts (re-read on scene reload/play)");
+
+    // The editable buffer: std::string-backed via the resize callback (the
+    // widget grows the string instead of a fixed-capacity char array).
+    ImGui::InputTextMultiline("##script", script->buffer.data(), script->buffer.size() + 1,
+                              ImVec2(-FLT_MIN, -FLT_MIN),
+                              ImGuiInputTextFlags_CallbackResize, scriptBufferResizeCallback,
+                              &script->buffer);
+    if (ImGui::IsItemEdited())
+        script->dirty = true;
+    ImGui::End();
+}
+
+// -- Popups (texture preview / mesh info) ----------------------------------------
+
+void Editor::drawTexturePreview() {
+    Impl& impl = *impl_;
+
+    // New preview request (browser double-click / verification hook): read
+    // the image header (dimensions only — the GPU upload happens lazily in
+    // getTextureView on the first popup frame) and open the popup.
+    if (!impl.pendingTexturePreviewPath.empty()) {
+        impl.texturePreview.assetPath = impl.pendingTexturePreviewPath;
+        impl.pendingTexturePreviewPath.clear();
+        const std::filesystem::path requested(impl.texturePreview.assetPath);
+        const std::filesystem::path absolute = requested.is_absolute()
+            ? requested
+            : fs::Paths::assetPath(impl.texturePreview.assetPath);
+        int width = 0;
+        int height = 0;
+        int channels = 0;
+        impl.texturePreview.headerFailed =
+            stbi_info(absolute.string().c_str(), &width, &height, &channels) == 0;
+        impl.texturePreview.pixelWidth = static_cast<uint32_t>(std::max(0, width));
+        impl.texturePreview.pixelHeight = static_cast<uint32_t>(std::max(0, height));
+        ImGui::OpenPopup("Texture Preview");
+        VLK_LOG_INFO("Editor: texture preview requested for '{}' ({}x{})",
+                     impl.texturePreview.assetPath, impl.texturePreview.pixelWidth,
+                     impl.texturePreview.pixelHeight);
+    }
+
+    if (!ImGui::BeginPopup("Texture Preview")) {
+        // Popup closed (or not yet open): the cached descriptor set goes
+        // back to ImGui's pool.
+        if (impl.texturePreview.set != VK_NULL_HANDLE) {
+            ImGui_ImplVulkan_RemoveTexture(impl.texturePreview.set);
+            impl.texturePreview.set = VK_NULL_HANDLE;
+            impl.texturePreview.imageView = nullptr;
+        }
+        return;
+    }
+
+    Renderer::OffscreenViewInfo info;
+    const bool resolved = impl.renderer != nullptr &&
+                          impl.renderer->getTextureView(impl.texturePreview.assetPath, info) &&
+                          info.imageView != nullptr;
+    if (!resolved) {
+        ImGui::Text("Preview unavailable: '%s' could not be loaded",
+                    impl.texturePreview.assetPath.c_str());
+    } else {
+        // Re-wrap when the GPU identity changed (texture created/destroyed —
+        // the epoch from getTextureView, same rule as the viewport preview).
+        if (impl.texturePreview.set == VK_NULL_HANDLE ||
+            impl.texturePreview.imageView != info.imageView ||
+            impl.texturePreview.generation != info.generation) {
+            if (impl.texturePreview.set != VK_NULL_HANDLE)
+                ImGui_ImplVulkan_RemoveTexture(impl.texturePreview.set);
+            impl.texturePreview.set = ImGui_ImplVulkan_AddTexture(
+                static_cast<VkImageView>(info.imageView),
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            impl.texturePreview.imageView = info.imageView;
+            impl.texturePreview.generation = info.generation;
+            VLK_LOG_INFO("Editor: texture preview bound to '{}' (texture epoch {})",
+                         impl.texturePreview.assetPath, info.generation);
+        }
+        // Letterbox into a 512px box.
+        float width = static_cast<float>(impl.texturePreview.pixelWidth);
+        float height = static_cast<float>(impl.texturePreview.pixelHeight);
+        if (width <= 0.0f || height <= 0.0f) {
+            width = 128.0f;
+            height = 128.0f;
+        } else {
+            const float scale = std::min(1.0f, 512.0f / std::max(width, height));
+            width *= scale;
+            height *= scale;
+        }
+        ImGui::Image(
+            static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(impl.texturePreview.set)),
+            ImVec2(width, height));
+        if (impl.texturePreview.headerFailed)
+            ImGui::TextDisabled("%s — image header unreadable",
+                                impl.texturePreview.assetPath.c_str());
+        else
+            ImGui::TextDisabled("%s — %u x %u", impl.texturePreview.assetPath.c_str(),
+                                impl.texturePreview.pixelWidth,
+                                impl.texturePreview.pixelHeight);
+    }
+    if (ImGui::Button("Close"))
+        ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+void Editor::drawMeshInfo() {
+    Impl& impl = *impl_;
+
+    // New info request (browser double-click / verification hook): parse the
+    // file once (CPU-side MeshLoader — meshes are small) and open the popup.
+    if (!impl.pendingMeshInfoPath.empty()) {
+        impl.meshInfo = {};
+        impl.meshInfo.assetPath = impl.pendingMeshInfoPath;
+        impl.pendingMeshInfoPath.clear();
+        const MeshData data = loadMesh(impl.meshInfo.assetPath);
+        impl.meshInfo.vertexCount = data.vertices.size();
+        impl.meshInfo.indexCount = data.indices.size();
+        impl.meshInfo.failed = data.vertices.empty() || data.indices.empty();
+        impl.meshInfo.parsed = true;
+        const std::filesystem::path requested(impl.meshInfo.assetPath);
+        const std::filesystem::path absolute =
+            requested.is_relative() ? fs::Paths::assetPath(impl.meshInfo.assetPath) : requested;
+        std::error_code sizeError;
+        impl.meshInfo.fileBytes = std::filesystem::file_size(absolute, sizeError);
+        ImGui::OpenPopup("Mesh Info");
+        VLK_LOG_INFO("Editor: mesh info for '{}' ({} vertices, {} indices)",
+                     impl.meshInfo.assetPath, impl.meshInfo.vertexCount,
+                     impl.meshInfo.indexCount);
+    }
+
+    if (!ImGui::BeginPopup("Mesh Info"))
+        return;
+    ImGui::Text("%s", impl.meshInfo.assetPath.c_str());
+    ImGui::Separator();
+    if (!impl.meshInfo.parsed || impl.meshInfo.failed) {
+        ImGui::Text("Not parseable as a mesh.");
+    } else {
+        // Read-only for now (ED-4): the file stem as the name plus counts.
+        ImGui::TextDisabled("name: %s", fs::stem(impl.meshInfo.assetPath).c_str());
+        ImGui::Text("vertices: %zu", impl.meshInfo.vertexCount);
+        ImGui::Text("indices: %zu", impl.meshInfo.indexCount);
+        ImGui::Text("triangles: %zu", impl.meshInfo.indexCount / 3);
+        ImGui::TextDisabled("file size: %s", formatSizeBytes(impl.meshInfo.fileBytes).c_str());
+    }
+    if (ImGui::Button("Close"))
+        ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+/// Verification hook for ED-4 (sibling of the pick/play/tab hooks): with
+/// VLK_EDITOR_BROWSER_DEBUG set, the editor drives the browser + script tabs
+/// on a fixed script — sandbox runs can exercise browser actions and script
+/// editing without input automation. Value: semicolon-separated steps, run
+/// in order —
+///     "list"         log the browser listing (depth, [D]/[F], relPath, size)
+///     "filter:TEXT"  set the filter, then log the visible row count
+///     "refresh"      force a rescan, then log the visible row count
+///     "open:REL"     asset-relative double-click equivalent: .scene -> scene
+///                    tab (+ queued activation), .lua -> script tab, .png/
+///                    .jpg -> texture preview popup, .gltf/... -> mesh info
+///     "scenes"       log the open scene tabs (index, id, title, dirty, tree)
+///     "scripts"      log the script tabs (index, id, dirty, path, bytes)
+///     "edit:TEXT"    replace the ACTIVE script tab's buffer with TEXT
+///                    ("\\n" unescapes to a newline) and mark it dirty
+///     "save"         save the ACTIVE script tab to disk (the Ctrl+S path)
+///     "texture:REL"  texture-preview equivalent (logs the resolved view)
+///     "wait:N"       gate the following steps for N editor frames
+///     "quit"         invoke the editor quit callback (graceful shutdown)
+/// Example: "list;open:scenes/ui_demo.scene;wait:30;list;
+/// open:scripts/ed4_scratch.lua;wait:10;edit:print('edited')\n;save;scripts;
+/// texture:textures/checker.png;wait:30;quit".
+/// Inert without the env var.
+void Editor::updateBrowserDebugHook() {
+    Impl& impl = *impl_;
+    const uint64_t frame = ++impl.browserDebugFrame;
+
+    if (!impl.browserDebugParsed) {
+        impl.browserDebugParsed = true;
+        if (const char* spec = std::getenv("VLK_EDITOR_BROWSER_DEBUG")) {
+            std::string_view rest = spec;
+            bool allParsed = true;
+            while (allParsed && !rest.empty()) {
+                const size_t separator = rest.find(';');
+                const std::string_view item = rest.substr(
+                    0, separator == std::string_view::npos ? rest.size() : separator);
+                rest = separator == std::string_view::npos
+                    ? std::string_view{}
+                    : rest.substr(separator + 1);
+                auto push = [&](Impl::BrowserDebugStep::Kind kind, std::string text = {}) {
+                    Impl::BrowserDebugStep step;
+                    step.kind = kind;
+                    step.text = std::move(text);
+                    impl.browserDebugSteps.push_back(std::move(step));
+                };
+                if (item == "quit") {
+                    push(Impl::BrowserDebugStep::Kind::Quit);
+                } else if (item == "list") {
+                    push(Impl::BrowserDebugStep::Kind::List);
+                } else if (item == "refresh") {
+                    push(Impl::BrowserDebugStep::Kind::Refresh);
+                } else if (item == "scripts") {
+                    push(Impl::BrowserDebugStep::Kind::Scripts);
+                } else if (item == "scenes") {
+                    push(Impl::BrowserDebugStep::Kind::Scenes);
+                } else if (item == "save") {
+                    push(Impl::BrowserDebugStep::Kind::Save);
+                } else if (item.rfind("filter:", 0) == 0) {
+                    push(Impl::BrowserDebugStep::Kind::Filter, std::string(item.substr(7)));
+                } else if (item.rfind("open:", 0) == 0) {
+                    push(Impl::BrowserDebugStep::Kind::Open, std::string(item.substr(5)));
+                } else if (item.rfind("edit:", 0) == 0) {
+                    push(Impl::BrowserDebugStep::Kind::Edit, std::string(item.substr(5)));
+                } else if (item.rfind("texture:", 0) == 0) {
+                    push(Impl::BrowserDebugStep::Kind::Texture, std::string(item.substr(8)));
+                } else if (item.rfind("wait:", 0) == 0) {
+                    Impl::BrowserDebugStep step;
+                    step.kind = Impl::BrowserDebugStep::Kind::Wait;
+                    step.frames = std::strtoull(std::string(item.substr(5)).c_str(),
+                                                nullptr, 10);
+                    impl.browserDebugSteps.push_back(std::move(step));
+                } else {
+                    allParsed = false;
+                }
+            }
+            if (allParsed && !impl.browserDebugSteps.empty()) {
+                VLK_LOG_INFO("Editor: browser-debug script armed ({} steps)",
+                             impl.browserDebugSteps.size());
+            } else {
+                VLK_LOG_WARN("Editor: VLK_EDITOR_BROWSER_DEBUG='{}' not understood "
+                             "(expected 'list'/'filter:TEXT'/'refresh'/'open:REL'/"
+                             "'scenes'/'scripts'/'edit:TEXT'/'save'/'texture:REL'/"
+                             "'wait:N'/'quit', semicolon-separated)",
+                             spec);
+                impl.browserDebugSteps.clear();
+            }
+        }
+    }
+
+    while (impl.browserDebugCursor < impl.browserDebugSteps.size() &&
+           frame >= impl.browserDebugDueFrame) {
+        const Impl::BrowserDebugStep& step = impl.browserDebugSteps[impl.browserDebugCursor];
+        switch (step.kind) {
+            case Impl::BrowserDebugStep::Kind::Wait:
+                impl.browserDebugDueFrame = frame + step.frames;
+                break;
+            case Impl::BrowserDebugStep::Kind::List: {
+                ensureBrowserRoot();
+                const auto& rows = impl.browser.rows();
+                VLK_LOG_INFO("Editor: browser-debug listing of '{}' ({} rows, filter '{}')",
+                             impl.browser.root().string(), rows.size(),
+                             impl.browser.filter());
+                for (const BrowserRow& row : rows) {
+                    VLK_LOG_INFO("Editor: browser-debug   {}{} {} {}",
+                                 std::string(static_cast<size_t>(row.depth) * 2, ' '),
+                                 row.isDirectory ? "[D]" : "[F]", row.relPath,
+                                 row.isDirectory
+                                     ? std::string("dir")
+                                     : std::format("{} bytes", row.sizeBytes));
+                }
+                break;
+            }
+            case Impl::BrowserDebugStep::Kind::Filter:
+                ensureBrowserRoot();
+                impl.browser.setFilter(step.text);
+                std::snprintf(impl.browserFilter, sizeof(impl.browserFilter), "%s",
+                              step.text.c_str());
+                VLK_LOG_INFO("Editor: browser-debug filter '{}' -> {} rows", step.text,
+                             impl.browser.rows().size());
+                break;
+            case Impl::BrowserDebugStep::Kind::Refresh:
+                ensureBrowserRoot();
+                impl.browser.refresh();
+                VLK_LOG_INFO("Editor: browser-debug refresh -> {} rows",
+                             impl.browser.rows().size());
+                break;
+            case Impl::BrowserDebugStep::Kind::Open: {
+                ensureBrowserRoot();
+                BrowserRow row;
+                row.path = fs::Paths::assetPath(step.text);
+                row.relPath = step.text; // asset-relative == browser-relative
+                row.name = row.path.filename().string();
+                VLK_LOG_INFO("Editor: browser-debug open '{}'", step.text);
+                openBrowserEntry(row);
+                break;
+            }
+            case Impl::BrowserDebugStep::Kind::Scenes: {
+                SceneManager& scenes = SceneManager::get();
+                VLK_LOG_INFO("Editor: browser-debug scene tabs ({} open, active {}):",
+                             scenes.tabCount(), scenes.activeIndex());
+                for (int index = 0; index < scenes.tabCount(); ++index) {
+                    const SceneTab* tab = scenes.tab(index);
+                    VLK_LOG_INFO("Editor: browser-debug   scene {}: id={} title='{}' "
+                                 "dirty={} tree={}",
+                                 index, tab->id, tab->title(), tab->dirty,
+                                 tab->root
+                                     ? std::format("attached root '{}' ({} nodes)",
+                                                   tab->root->name(), countNodes(tab->root.get()))
+                                     : std::string("suspended (serialized state)"));
+                }
+                break;
+            }
+            case Impl::BrowserDebugStep::Kind::Scripts:
+                VLK_LOG_INFO("Editor: browser-debug script tabs ({} open, active id {}):",
+                             impl.scriptTabs.size(), impl.activeScriptId);
+                for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+                    const Impl::ScriptTab& tab = impl.scriptTabs[index];
+                    VLK_LOG_INFO("Editor: browser-debug   script {}: id={} dirty={} "
+                                 "path='{}' bytes={}",
+                                 index, tab.id, tab.dirty, tab.path.string(),
+                                 tab.buffer.size());
+                }
+                break;
+            case Impl::BrowserDebugStep::Kind::Edit: {
+                if (Impl::ScriptTab* script = impl.activeScriptTab()) {
+                    script->buffer = unescapeNewlines(step.text);
+                    script->dirty = true;
+                    VLK_LOG_INFO("Editor: browser-debug edited script '{}' "
+                                 "(now {} bytes, dirty)",
+                                 script->path.string(), script->buffer.size());
+                } else {
+                    VLK_LOG_WARN("Editor: browser-debug edit: no active script tab");
+                }
+                break;
+            }
+            case Impl::BrowserDebugStep::Kind::Save: {
+                bool saved = false;
+                for (size_t index = 0; index < impl.scriptTabs.size(); ++index) {
+                    if (static_cast<int64_t>(impl.scriptTabs[index].id) ==
+                        impl.activeScriptId) {
+                        VLK_LOG_INFO("Editor: browser-debug -> save active script");
+                        saveScriptTab(index);
+                        saved = true;
+                        break;
+                    }
+                }
+                if (!saved)
+                    VLK_LOG_WARN("Editor: browser-debug save: no active script tab");
+                break;
+            }
+            case Impl::BrowserDebugStep::Kind::Texture:
+                ensureBrowserRoot();
+                VLK_LOG_INFO("Editor: browser-debug texture preview '{}'", step.text);
+                impl.pendingTexturePreviewPath = step.text;
+                break;
+            case Impl::BrowserDebugStep::Kind::Quit:
+                VLK_LOG_INFO("Editor: browser-debug quit");
+                if (impl.quitCallback)
+                    impl.quitCallback();
+                else
+                    VLK_LOG_WARN("Editor: browser-debug quit without a quit callback");
+                break;
+        }
+        ++impl.browserDebugCursor;
     }
 }
 

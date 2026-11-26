@@ -1,10 +1,12 @@
 #pragma once
 
 #include "vlk/Core/Defines.hpp"
+#include "vlk/Editor/AssetBrowser.hpp"
 
 #include <glm/glm.hpp>
 
 #include <cstdint>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <string>
@@ -71,6 +73,19 @@ enum class PlayState { Stopped, Playing, Paused };
 ///    the previous tab (its state is serialized into the tab and its tree
 ///    destroyed) and attaches the new one. Switching tabs while playing
 ///    stops playback first.
+///  - Asset browser + script tabs (ED-4): an "Assets" panel docked
+///    bottom-left (below Hierarchy) browsing Paths::base()/assets/
+///    recursively (filter box, refresh button, 2 Hz mtime-polling rescan).
+///    Double-click actions: .scene opens a scene tab; .lua opens a SCRIPT
+///    EDIT TAB (full multiline editing, Ctrl+S/button save to disk, dirty
+///    tracking, shared unsaved-changes close prompt); .png/.jpg opens a
+///    texture preview popup (the texture resolved through
+///    Renderer::getTextureView); .gltf/... opens a read-only mesh info
+///    popup; anything else does nothing. Script tabs SHARE the top tab bar
+///    (drawn after the scene tabs — one bar, one dirty-dot/close-prompt
+///    model); their editing surface is a "Script Editor" window docked with
+///    the Viewport. Saving a script does NOT hot-reload running LuaScripts
+///    (they re-read their source on scene reload/play).
 class VLK_API Editor {
 public:
     Editor();
@@ -244,6 +259,52 @@ private:
     /// open/activate/close/dirty and quits from the semicolon-separated
     /// VLK_EDITOR_TAB_DEBUG grammar (see the .cpp).
     void updateTabDebugHook();
+
+    // -- Asset browser + script tabs (ED-4) --------------------------------------
+    /// The bottom-left Assets panel: filter box + Refresh button, recursive
+    /// tree of Paths::base()/assets/ (folder/file glyphs + sizes), double-
+    /// click/Enter dispatch via openBrowserEntry(), 2 Hz auto-refresh tick
+    /// (listing only — no asset hot-reload).
+    void drawBrowserPanel();
+    /// Lazily points the browser at Paths::base()/assets/ (first use; the
+    /// app's Paths are initialized before the editor renders).
+    void ensureBrowserRoot();
+    /// Runs a browser row's double-click action (AssetBrowser::actionFor):
+    /// .scene -> openScene + queued activation; .lua -> script tab;
+    /// .png/.jpg -> texture preview popup; .gltf/... -> mesh info popup;
+    /// anything else logs a no-op. Folders do nothing.
+    void openBrowserEntry(const BrowserRow& row);
+    /// The script editing surface for the ACTIVE script tab (multiline
+    /// buffer, Save button + dirty tracking). Docked with the Viewport (same
+    /// center dock node); the tab itself lives in the top tab bar.
+    void drawScriptEditorPanel();
+    /// Opens (or focuses) the script tab for `path` and selects it. -1 when
+    /// the file cannot be read.
+    int openScriptTab(const std::filesystem::path& path);
+    /// Writes the tab's buffer back to its file through
+    /// AssetBrowser::writeScriptFile (the test-covered helper) and clears the
+    /// dirty flag. Saving does NOT hot-reload running LuaScripts.
+    void saveScriptTab(size_t index);
+    /// Closes a script tab: a dirty tab opens the shared unsaved-changes
+    /// prompt instead (the modal or the verification hook resolves it via
+    /// resolveClosePrompt).
+    void requestCloseScriptTab(size_t index);
+    void queueScriptClose(size_t index);
+    /// Queued script closes, applied by applyPendingNodeDestruction() (the
+    /// top tab bar is mid-iteration when a close is requested).
+    void applyPendingScriptOps();
+    /// The texture preview popup (opened by a browser double-click or the
+    /// verification hook): resolves the asset through
+    /// Renderer::getTextureView and displays it via ImGui_ImplVulkan_AddTexture
+    /// (cached per view + texture epoch, like the viewport preview).
+    void drawTexturePreview();
+    /// The read-only mesh info popup (file name + vertex/index counts).
+    void drawMeshInfo();
+    /// Verification hook (inert without the env var): drives the browser
+    /// listing/filter and double-click equivalents + script editing/saving
+    /// from the semicolon-separated VLK_EDITOR_BROWSER_DEBUG grammar (see
+    /// the .cpp).
+    void updateBrowserDebugHook();
 
     void drawViewportPanel();
     void drawStatsPanel();

@@ -103,6 +103,13 @@ struct Renderer::Impl {
     /// demo geometry scales its aspect ratio against it.
     VkExtent2D activeExtent{};
 
+    /// Texture-store epoch (ED-4): bumped on every texture create/destroy
+    /// handed out through the facade; getTextureView reports it as the
+    /// OffscreenViewInfo generation so the editor re-wraps cached descriptor
+    /// sets when a texture's GPU identity changed (same invalidation rule as
+    /// the pass-runtime generation).
+    uint64_t textureEpoch = 1;
+
     uint32_t frameIndex = 0;
     uint32_t currentImageIndex = 0;
     // Framebuffer size the current swapchain was built for; resets the
@@ -637,7 +644,11 @@ uint32_t Renderer::createTextureFromAsset(std::string_view assetPath) {
         VLK_LOG_WARN("Renderer::createTextureFromAsset called before init; ignoring");
         return 0;
     }
-    return impl_->resources.loadTextureAsset(impl_->context, impl_->uploads, assetPath);
+    const uint32_t textureId =
+        impl_->resources.loadTextureAsset(impl_->context, impl_->uploads, assetPath);
+    if (textureId != 0)
+        ++impl_->textureEpoch; // texture-store identity changed (see getTextureView)
+    return textureId;
 }
 
 uint32_t Renderer::createTextureFromMemory(const uint8_t* data, size_t size) {
@@ -645,7 +656,11 @@ uint32_t Renderer::createTextureFromMemory(const uint8_t* data, size_t size) {
         VLK_LOG_WARN("Renderer::createTextureFromMemory called before init; ignoring");
         return 0;
     }
-    return impl_->resources.loadTextureMemory(impl_->context, impl_->uploads, data, size);
+    const uint32_t textureId =
+        impl_->resources.loadTextureMemory(impl_->context, impl_->uploads, data, size);
+    if (textureId != 0)
+        ++impl_->textureEpoch;
+    return textureId;
 }
 
 uint32_t Renderer::createTextureFromPixels(uint32_t width, uint32_t height, const uint8_t* rgba) {
@@ -653,7 +668,11 @@ uint32_t Renderer::createTextureFromPixels(uint32_t width, uint32_t height, cons
         VLK_LOG_WARN("Renderer::createTextureFromPixels called before init; ignoring");
         return 0;
     }
-    return impl_->resources.createTexture(impl_->context, impl_->uploads, width, height, rgba);
+    const uint32_t textureId =
+        impl_->resources.createTexture(impl_->context, impl_->uploads, width, height, rgba);
+    if (textureId != 0)
+        ++impl_->textureEpoch;
+    return textureId;
 }
 
 void Renderer::destroyTexture(uint32_t textureId) {
@@ -661,6 +680,7 @@ void Renderer::destroyTexture(uint32_t textureId) {
         return;
 
     impl_->resources.destroyTexture(impl_->context, textureId);
+    ++impl_->textureEpoch; // the view/sampler handed out for this id are gone
 }
 
 // -- Materials -------------------------------------------------------------------
@@ -747,6 +767,46 @@ bool Renderer::getOffscreenView(std::string_view targetName, OffscreenViewInfo& 
     }
 
     return impl_->resources.getOffscreenView(impl_->graph, targetName, out);
+}
+
+/// Texture-asset view exposure (ED-4). Resolves the texture id through the
+/// material path's registry cache (loading the asset on first use — the
+/// one-off staging upload is a separate fenced submission, safe while a frame
+/// is being recorded), then hands out the stored view/sampler with the
+/// texture-store epoch as the generation. A stale path-cache entry (the
+/// texture was destroyed since) is dropped and the load retried once.
+bool Renderer::getTextureView(std::string_view assetPath, OffscreenViewInfo& out) const {
+    if (impl_ == nullptr) {
+        VLK_LOG_WARN("Renderer::getTextureView called before init");
+        return false;
+    }
+
+    Impl& impl = *impl_;
+    const std::string key = fs::normalized(assetPath);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        uint32_t textureId = 0;
+        if (const auto cached = impl.resources.texturePathCache.find(key);
+            cached != impl.resources.texturePathCache.end())
+            textureId = cached->second;
+        if (textureId == 0) {
+            textureId = impl.resources.loadTextureAsset(impl.context, impl.uploads, key);
+            if (textureId == 0)
+                return false; // decode failure (logged by the loader)
+            impl.resources.texturePathCache[key] = textureId;
+            ++impl.textureEpoch; // a new texture entered the store
+        }
+        const auto found = impl.resources.textures.find(textureId);
+        if (found != impl.resources.textures.end()) {
+            out.imageView = found->second.view;
+            out.sampler = found->second.sampler;
+            out.generation = static_cast<uint32_t>(impl.textureEpoch);
+            out.width = 0; // the registry does not track texture extents
+            out.height = 0;
+            return true;
+        }
+        impl.resources.texturePathCache.erase(key); // stale id — retry below
+    }
+    return false;
 }
 
 const CameraNode* Renderer::activeCamera() const {

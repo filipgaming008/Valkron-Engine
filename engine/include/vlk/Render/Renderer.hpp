@@ -169,6 +169,18 @@ public:
     /// such target exists (e.g. the default single-pass pipeline).
     bool getOffscreenView(std::string_view targetName, OffscreenViewInfo& out) const;
 
+    /// Fills `out` with the view/sampler of a texture ASSET (editor texture
+    /// preview, ED-4) — mirrors getOffscreenView. The image is loaded through
+    /// the same registry the material path uses (loaded once, cached by
+    /// normalized path — a material already sampling the file shares the
+    /// texture). `generation` is the texture-store epoch, bumped on every
+    /// texture create/destroy: consumers re-wrap their descriptor set when it
+    /// or the view pointer changes, exactly like the pass-runtime generation
+    /// above. width/height stay 0 (the registry does not track texture
+    /// extents; the consumer reads the image header for its aspect).
+    /// False when the asset cannot be loaded.
+    bool getTextureView(std::string_view assetPath, OffscreenViewInfo& out) const;
+
     /// The camera node currently bound for the scene pass's camera UBO (the
     /// last pointer handed to setCamera()), or nullptr before the first bind.
     /// The editor reads this to remember/restore the application's camera
