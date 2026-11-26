@@ -5,7 +5,7 @@
 namespace vlk {
 namespace render {
 
-void OffscreenTarget::init(const Context& context, uint32_t width, uint32_t height,
+void OffscreenTarget::init(const RenderDevice& context, uint32_t width, uint32_t height,
                            VkFormat colorFormat) {
     VLK_VERIFY(width > 0 && height > 0, "Offscreen target size must be non-empty");
     extent = VkExtent2D{width, height};
@@ -76,7 +76,7 @@ void OffscreenTarget::init(const Context& context, uint32_t width, uint32_t heig
     VLK_LOG_INFO("Offscreen target created ({}x{})", width, height);
 }
 
-void OffscreenTarget::shutdown(const Context& context) {
+void OffscreenTarget::shutdown(const RenderDevice& context) {
     depth.shutdown(context);
     if (sampler != VK_NULL_HANDLE) {
         vkDestroySampler(context.device, sampler, nullptr);

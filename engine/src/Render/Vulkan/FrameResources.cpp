@@ -3,7 +3,7 @@
 namespace vlk {
 namespace render {
 
-void FrameResources::init(const Context& context) {
+void FrameResources::init(const RenderDevice& context) {
     VkDevice device = context.device;
 
     // Command pool + primary command buffers, resettable per frame.
@@ -32,7 +32,7 @@ void FrameResources::init(const Context& context) {
     }
 }
 
-void FrameResources::shutdown(const Context& context) {
+void FrameResources::shutdown(const RenderDevice& context) {
     for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; ++frame) {
         if (imageAvailable[frame] != VK_NULL_HANDLE)
             vkDestroySemaphore(context.device, imageAvailable[frame], nullptr);

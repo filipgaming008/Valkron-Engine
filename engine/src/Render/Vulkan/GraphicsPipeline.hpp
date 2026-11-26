@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Context.hpp"
+#include "RenderDevice.hpp"
 
 #include <filesystem>
 #include <vector>
@@ -26,14 +26,14 @@ static_assert(sizeof(DemoPushConstants) == 64,
 struct GraphicsPipeline {
     /// Demo triangle variant: 64-byte vertex-stage push constants, no
     /// descriptor sets.
-    void init(const Context& context, VkRenderPass renderPass,
+    void init(const RenderDevice& context, VkRenderPass renderPass,
               const std::filesystem::path& vertexShaderPath,
               const std::filesystem::path& fragmentShaderPath);
 
     /// General variant: `pushConstantSize` bytes of vertex-stage push
     /// constants (0 = none) plus optional descriptor set layouts (a post pass
     /// hands in its sampled-input set layout here).
-    void init(const Context& context, VkRenderPass renderPass,
+    void init(const RenderDevice& context, VkRenderPass renderPass,
               const std::filesystem::path& vertexShaderPath,
               const std::filesystem::path& fragmentShaderPath,
               uint32_t pushConstantSize,
@@ -44,7 +44,7 @@ struct GraphicsPipeline {
     /// test/write, and the push-constant stage flags (the mesh pipeline uses
     /// vertex-stage push constants; the tint reaches the fragment stage via
     /// varyings).
-    void init(const Context& context, VkRenderPass renderPass,
+    void init(const RenderDevice& context, VkRenderPass renderPass,
               const std::filesystem::path& vertexShaderPath,
               const std::filesystem::path& fragmentShaderPath,
               uint32_t pushConstantSize,
@@ -53,7 +53,7 @@ struct GraphicsPipeline {
               bool depthTestAndWrite,
               VkShaderStageFlags pushConstantStages = VK_SHADER_STAGE_VERTEX_BIT);
 
-    void shutdown(const Context& context);
+    void shutdown(const RenderDevice& context);
 
     VkPipeline handle = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;

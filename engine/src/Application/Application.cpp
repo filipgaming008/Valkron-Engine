@@ -151,7 +151,7 @@ int Application::run() {
             return false;
         });
     systems_->windowResized = getBus().subscribe<WindowResized>(
-        [this](const WindowResized& e) {
+        [this](const WindowResized&) {
             systems_->renderer->handleResize();
             return false;
         });

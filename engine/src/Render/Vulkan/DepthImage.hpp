@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Context.hpp"
+#include "RenderDevice.hpp"
 
 namespace vlk {
 namespace render {
@@ -11,9 +11,9 @@ namespace render {
 struct DepthImage {
     /// Creates the image and view. Defaults to D32_SFLOAT (universally
     /// supported for depth attachments; verified via format properties).
-    void init(const Context& context, uint32_t width, uint32_t height,
+    void init(const RenderDevice& context, uint32_t width, uint32_t height,
               VkFormat format = VK_FORMAT_D32_SFLOAT);
-    void shutdown(const Context& context);
+    void shutdown(const RenderDevice& context);
 
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation allocation = VK_NULL_HANDLE;

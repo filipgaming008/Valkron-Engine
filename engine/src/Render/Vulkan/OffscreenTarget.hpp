@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Context.hpp"
+#include "RenderDevice.hpp"
 #include "DepthImage.hpp"
 
 namespace vlk {
@@ -12,8 +12,8 @@ namespace render {
 struct OffscreenTarget {
     /// Creates the images, views and sampler. `colorFormat` is typically the
     /// swapchain's format so offscreen and final passes stay compatible.
-    void init(const Context& context, uint32_t width, uint32_t height, VkFormat colorFormat);
-    void shutdown(const Context& context);
+    void init(const RenderDevice& context, uint32_t width, uint32_t height, VkFormat colorFormat);
+    void shutdown(const RenderDevice& context);
 
     VkImage image = VK_NULL_HANDLE;
     VmaAllocation allocation = VK_NULL_HANDLE;

@@ -41,13 +41,13 @@ VkShaderModule createShaderModule(VkDevice device, const std::filesystem::path& 
 
 } // namespace
 
-void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
+void GraphicsPipeline::init(const RenderDevice& context, VkRenderPass renderPass,
                             const std::filesystem::path& vertexShaderPath,
                             const std::filesystem::path& fragmentShaderPath) {
     init(context, renderPass, vertexShaderPath, fragmentShaderPath, sizeof(DemoPushConstants), {});
 }
 
-void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
+void GraphicsPipeline::init(const RenderDevice& context, VkRenderPass renderPass,
                             const std::filesystem::path& vertexShaderPath,
                             const std::filesystem::path& fragmentShaderPath,
                             uint32_t pushConstantSize,
@@ -56,7 +56,7 @@ void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
          /*vertexInput=*/nullptr, /*depthTestAndWrite=*/false);
 }
 
-void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
+void GraphicsPipeline::init(const RenderDevice& context, VkRenderPass renderPass,
                             const std::filesystem::path& vertexShaderPath,
                             const std::filesystem::path& fragmentShaderPath,
                             uint32_t pushConstantSize,
@@ -192,7 +192,7 @@ void GraphicsPipeline::init(const Context& context, VkRenderPass renderPass,
                  vertexShaderPath.string(), fragmentShaderPath.string());
 }
 
-void GraphicsPipeline::shutdown(const Context& context) {
+void GraphicsPipeline::shutdown(const RenderDevice& context) {
     if (handle != VK_NULL_HANDLE) {
         vkDestroyPipeline(context.device, handle, nullptr);
         handle = VK_NULL_HANDLE;

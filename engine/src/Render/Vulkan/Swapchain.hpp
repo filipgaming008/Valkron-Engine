@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Context.hpp"
+#include "RenderDevice.hpp"
 
 #include <vector>
 
@@ -11,9 +11,9 @@ namespace render {
 /// window size; the facade drives it when the framebuffer changed or the
 /// swapchain went stale.
 struct Swapchain {
-    void init(const Context& context, uint32_t requestedWidth, uint32_t requestedHeight);
-    void shutdown(const Context& context);
-    void recreate(const Context& context, uint32_t requestedWidth, uint32_t requestedHeight) {
+    void init(const RenderDevice& context, uint32_t requestedWidth, uint32_t requestedHeight);
+    void shutdown(const RenderDevice& context);
+    void recreate(const RenderDevice& context, uint32_t requestedWidth, uint32_t requestedHeight) {
         shutdown(context);
         init(context, requestedWidth, requestedHeight);
     }

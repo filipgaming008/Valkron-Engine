@@ -1,4 +1,4 @@
-#include "Context.hpp"
+#include "RenderDevice.hpp"
 
 #include "vlk/Core/Log.hpp"
 #include "vlk/Window/Window.hpp"
@@ -83,7 +83,7 @@ const char* deviceTypeToString(VkPhysicalDeviceType type) {
 
 /// Picks the best physical device that supports swapchain, a graphics queue
 /// family and a present queue family; discrete beats integrated.
-bool pickPhysicalDevice(Context& context) {
+bool pickPhysicalDevice(RenderDevice& context) {
     uint32_t deviceCount = 0;
     VLK_VK_CHECK(vkEnumeratePhysicalDevices(context.instance, &deviceCount, nullptr));
     if (deviceCount == 0) {
@@ -177,9 +177,9 @@ bool pickPhysicalDevice(Context& context) {
 
 } // namespace
 
-// -- Context ------------------------------------------------------------------
+// -- RenderDevice -------------------------------------------------------------
 
-bool Context::init(Window& window) {
+bool RenderDevice::init(Window& window) {
     // Loader: resolves the global Vulkan entry points.
     VkResult loaderResult = volkInitialize();
     if (loaderResult != VK_SUCCESS) {
@@ -312,7 +312,7 @@ bool Context::init(Window& window) {
     return true;
 }
 
-void Context::shutdown() {
+void RenderDevice::shutdown() {
     if (allocator != VK_NULL_HANDLE) {
         vmaDestroyAllocator(allocator);
         allocator = VK_NULL_HANDLE;

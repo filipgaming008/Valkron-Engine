@@ -5,7 +5,7 @@
 namespace vlk {
 namespace render {
 
-void DepthImage::init(const Context& context, uint32_t width, uint32_t height, VkFormat format) {
+void DepthImage::init(const RenderDevice& context, uint32_t width, uint32_t height, VkFormat format) {
     VLK_VERIFY(width > 0 && height > 0, "Depth image size must be non-empty");
     extent = VkExtent2D{width, height};
     this->format = format;
@@ -51,7 +51,7 @@ void DepthImage::init(const Context& context, uint32_t width, uint32_t height, V
     VLK_LOG_INFO("Depth image created ({}x{})", width, height);
 }
 
-void DepthImage::shutdown(const Context& context) {
+void DepthImage::shutdown(const RenderDevice& context) {
     if (view != VK_NULL_HANDLE) {
         vkDestroyImageView(context.device, view, nullptr);
         view = VK_NULL_HANDLE;

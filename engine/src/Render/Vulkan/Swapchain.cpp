@@ -68,7 +68,7 @@ VkExtent2D chooseExtent(const VkSurfaceCapabilitiesKHR& capabilities,
 
 } // namespace
 
-void Swapchain::init(const Context& context, uint32_t requestedWidth, uint32_t requestedHeight) {
+void Swapchain::init(const RenderDevice& context, uint32_t requestedWidth, uint32_t requestedHeight) {
     VkPhysicalDevice physicalDevice = context.physicalDevice;
     VkSurfaceKHR surface = context.surface;
     VkDevice device = context.device;
@@ -162,7 +162,7 @@ void Swapchain::init(const Context& context, uint32_t requestedWidth, uint32_t r
                  formatToString(format), presentModeToString(presentMode));
 }
 
-void Swapchain::shutdown(const Context& context) {
+void Swapchain::shutdown(const RenderDevice& context) {
     for (VkImageView view : views) {
         if (view != VK_NULL_HANDLE)
             vkDestroyImageView(context.device, view, nullptr);

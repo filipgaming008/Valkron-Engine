@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Context.hpp"
+#include "RenderDevice.hpp"
 
 #include <array>
 #include <vector>
@@ -18,11 +18,11 @@ inline constexpr uint32_t MAX_FRAMES_IN_FLIGHT = 2;
 /// first frame does not block).
 ///
 /// NOTE: the "render finished" (present-wait) semaphore is NOT per frame — it
-/// must be per swapchain image (owned by Renderer::Impl as presentDone) since
+/// must be per swapchain image (owned by the pass graph as presentDone) since
 /// the presentation engine consumes it per acquired image index.
 struct FrameResources {
-    void init(const Context& context);
-    void shutdown(const Context& context);
+    void init(const RenderDevice& context);
+    void shutdown(const RenderDevice& context);
 
     VkCommandPool commandPool = VK_NULL_HANDLE;
     std::array<VkCommandBuffer, MAX_FRAMES_IN_FLIGHT> commandBuffers{};
