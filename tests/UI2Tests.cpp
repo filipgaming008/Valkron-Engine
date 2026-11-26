@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -54,6 +55,16 @@ static void unsetEnv(const char* name) {
 #else
     unsetenv(name);
 #endif
+}
+
+/// Force the watched file's mtime strictly later. Back-to-back writes within
+/// microseconds can land on the same timestamp (CI VMs have coarse clocks),
+/// which the watch hook correctly reports as "unchanged".
+static void bumpMTime(const std::filesystem::path& file, const std::chrono::seconds offset) {
+    std::error_code ec;
+    const auto t = std::filesystem::last_write_time(file, ec);
+    if (!ec)
+        std::filesystem::last_write_time(file, t + offset, ec);
 }
 
 
@@ -627,6 +638,7 @@ TEST_F(UI2, ThemeWatchHookSwitchesThemes) {
         ASSERT_TRUE(out.good());
         out << "themes/watch-light.json\n";
     }
+    bumpMTime(watchFile, std::chrono::seconds(1));
 
     setEnv("VLK_UI_THEME_WATCH", watchFile.string().c_str());
 
@@ -640,6 +652,7 @@ TEST_F(UI2, ThemeWatchHookSwitchesThemes) {
         std::ofstream out(watchFile);
         out << "themes/watch-light.json  \n"; // trimmed on read
     }
+    bumpMTime(watchFile, std::chrono::seconds(2));
     UIRenderer::get().updateThemeWatch();
     EXPECT_EQ(UIRenderer::get().theme().name, "watch-light");
 

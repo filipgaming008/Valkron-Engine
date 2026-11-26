@@ -74,9 +74,11 @@ TEST(FileSystem, ReadWriteBytes) {
 TEST(FileSystem, PathsResolve) {
     Paths::setBase("/opt/vlk");
     const std::filesystem::path p = Paths::assetPath("shaders/tri.spv");
-    EXPECT_EQ(p.string(), "/opt/vlk/assets/shaders/tri.spv");
+    // generic_string() so the expectation holds on both separator conventions
+    // (Windows joins with '\', the relative part keeps '/').
+    EXPECT_EQ(p.generic_string(), "/opt/vlk/assets/shaders/tri.spv");
     EXPECT_TRUE(Paths::isInitialized());
 
     Paths::setBase("");
-    EXPECT_EQ(Paths::assetPath("x.json").string(), "assets/x.json");
+    EXPECT_EQ(Paths::assetPath("x.json").generic_string(), "assets/x.json");
 }
