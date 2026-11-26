@@ -39,6 +39,24 @@ namespace stdfs = std::filesystem;
 
 // -- Helpers ------------------------------------------------------------------
 
+/// Portable env-var mutation: setenv/unsetenv are POSIX-only; MSVC uses
+/// _putenv_s (read back through getenv, same as the engine does).
+static void setEnv(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+static void unsetEnv(const char* name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
+
 /// Recording UIBatch: keeps quad AND glyph vertices so tests can assert the
 /// exact painted colors, headless.
 struct FakeBatch final : UIBatch {
@@ -610,7 +628,7 @@ TEST_F(UI2, ThemeWatchHookSwitchesThemes) {
         out << "themes/watch-light.json\n";
     }
 
-    setenv("VLK_UI_THEME_WATCH", watchFile.string().c_str(), 1);
+    setEnv("VLK_UI_THEME_WATCH", watchFile.string().c_str());
 
     // First poll arms the hook: it records the file's write time and loads
     // nothing (the scene's own hint established the starting theme).
@@ -633,6 +651,6 @@ TEST_F(UI2, ThemeWatchHookSwitchesThemes) {
     UIRenderer::get().updateThemeWatch();
     EXPECT_EQ(UIRenderer::get().theme().name, "watch-light");
 
-    unsetenv("VLK_UI_THEME_WATCH");
+    unsetEnv("VLK_UI_THEME_WATCH");
     stdfs::remove(watchFile); // later polls of the armed hook become no-ops
 }

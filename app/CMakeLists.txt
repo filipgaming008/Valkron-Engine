@@ -41,13 +41,21 @@ endif()
 # Runtime assets (copied next to the executable)
 # ---------------------------------------------------------------------------
 
-add_custom_command(TARGET Sandbox POST_BUILD
+set(VLK_ASSET_COPY_COMMANDS
     COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
         "${CMAKE_SOURCE_DIR}/engine/assets" "$<TARGET_FILE_DIR:Sandbox>/assets"
     COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
         "${CMAKE_SOURCE_DIR}/app/assets" "$<TARGET_FILE_DIR:Sandbox>/assets"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
-        "${CMAKE_BINARY_DIR}/spv" "$<TARGET_FILE_DIR:Sandbox>/assets"
+)
+if(GLSLANG_VALIDATOR)
+    # build/spv only exists when the shaders were compiled above.
+    list(APPEND VLK_ASSET_COPY_COMMANDS
+        COMMAND ${CMAKE_COMMAND} -E copy_directory_if_different
+            "${CMAKE_BINARY_DIR}/spv" "$<TARGET_FILE_DIR:Sandbox>/assets"
+    )
+endif()
+add_custom_command(TARGET Sandbox POST_BUILD
+    ${VLK_ASSET_COPY_COMMANDS}
     COMMENT "Copying engine/app assets"
     VERBATIM
 )
