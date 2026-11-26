@@ -24,7 +24,117 @@
                         "name": "click-me",
                         "anchors": [0.5, 0.0, 0.5, 0.0],
                         "offsets": [-90.0, 96.0, 90.0, 148.0],
-                        "focusable": true
+                        "focusable": true,
+                        "children": [
+                            {
+                                "type": "VBox",
+                                "name": "menu-vbox",
+                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                "offsets": [-110.0, 250.0, 290.0, 570.0],
+                                "color": [0.13, 0.16, 0.22, 0.92],
+                                "orientation": 1,
+                                "spacing": 8.0,
+                                "padding": [12.0, 12.0, 12.0, 12.0],
+                                "mainSizing": 1,
+                                "crossSizing": 2,
+                                "children": [
+                                    {
+                                        "type": "Label",
+                                        "name": "vbox-title",
+                                        "anchors": [0.0, 0.0, 0.0, 0.0],
+                                        "offsets": [0.0, 0.0, 100.0, 30.0],
+                                        "text": "VBox layout",
+                                        "fontSize": 22.0,
+                                        "textColor": [0.9, 0.93, 0.97, 1.0]
+                                    },
+                                    {
+                                        "type": "Button",
+                                        "name": "vbox-play",
+                                        "anchors": [0.0, 0.0, 0.0, 0.0],
+                                        "offsets": [0.0, 0.0, 140.0, 44.0],
+                                        "focusable": true
+                                    },
+                                    {
+                                        "type": "CheckBox",
+                                        "name": "vbox-shadows",
+                                        "anchors": [0.0, 0.0, 0.0, 0.0],
+                                        "offsets": [0.0, 0.0, 200.0, 36.0],
+                                        "checked": true
+                                    },
+                                    {
+                                        "type": "HBox",
+                                        "name": "vbox-actions",
+                                        "anchors": [0.0, 0.0, 0.0, 0.0],
+                                        "offsets": [0.0, 0.0, 200.0, 44.0],
+                                        "color": [0.0, 0.0, 0.0, 0.0],
+                                        "orientation": 0,
+                                        "spacing": 8.0,
+                                        "padding": [0.0, 0.0, 0.0, 0.0],
+                                        "mainSizing": 2,
+                                        "crossSizing": 2,
+                                        "children": [
+                                            {
+                                                "type": "Button",
+                                                "name": "vbox-yes",
+                                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                                "offsets": [0.0, 0.0, 140.0, 44.0],
+                                                "focusable": true
+                                            },
+                                            {
+                                                "type": "Button",
+                                                "name": "vbox-no",
+                                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                                "offsets": [0.0, 0.0, 140.0, 44.0],
+                                                "focusable": true
+                                            }
+                                        ]
+                                    },
+                                    {
+                                        "type": "Grid",
+                                        "name": "vbox-colors",
+                                        "anchors": [0.0, 0.0, 0.0, 0.0],
+                                        "offsets": [0.0, 0.0, 240.0, 80.0],
+                                        "color": [0.0, 0.0, 0.0, 0.0],
+                                        "columns": 2,
+                                        "rowSpacing": 8.0,
+                                        "spacing": 8.0,
+                                        "padding": [0.0, 0.0, 0.0, 0.0],
+                                        "mainSizing": 1,
+                                        "crossSizing": 2,
+                                        "children": [
+                                            {
+                                                "type": "Button",
+                                                "name": "color-red",
+                                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                                "offsets": [0.0, 0.0, 120.0, 36.0],
+                                                "color": [0.75, 0.26, 0.24, 1.0]
+                                            },
+                                            {
+                                                "type": "Button",
+                                                "name": "color-green",
+                                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                                "offsets": [0.0, 0.0, 120.0, 36.0],
+                                                "color": [0.24, 0.62, 0.34, 1.0]
+                                            },
+                                            {
+                                                "type": "Button",
+                                                "name": "color-blue",
+                                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                                "offsets": [0.0, 0.0, 120.0, 36.0],
+                                                "color": [0.23, 0.42, 0.78, 1.0]
+                                            },
+                                            {
+                                                "type": "Button",
+                                                "name": "color-amber",
+                                                "anchors": [0.0, 0.0, 0.0, 0.0],
+                                                "offsets": [0.0, 0.0, 120.0, 36.0],
+                                                "color": [0.83, 0.62, 0.22, 1.0]
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        ]
                     },
                     {
                         "type": "CheckBox",

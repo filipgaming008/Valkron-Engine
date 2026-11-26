@@ -28,12 +28,28 @@ void WidgetNode::layout(const UIRect& parentRect) {
     rect.width = std::max(0.0f, maxX - minX);
     rect.height = std::max(0.0f, maxY - minY);
 
-    // Children lay out within this rect.
-    const UIRect childRect = rect;
-    forEachChild([childRect](Node& child) {
+    // Children arrange themselves within this rect (containers override the
+    // hook and position their children sequentially instead).
+    arrangeChildren(rect);
+}
+
+void WidgetNode::arrangeChildren(const UIRect& contentRect) {
+    // Default arrangement: children position themselves from their own
+    // anchors+offsets within this widget's rect.
+    forEachChild([contentRect](Node& child) {
         if (auto* widget = dynamic_cast<WidgetNode*>(&child))
-            widget->layout(childRect);
+            widget->layout(contentRect);
     }, /*recursive=*/false);
+}
+
+void WidgetNode::layoutChildren() {
+    arrangeChildren(rect);
+}
+
+glm::vec2 WidgetNode::preferredSize() const {
+    // The offsets span: the size under equal (absolute-positioning) anchors.
+    // Content widgets (Label) and containers override this.
+    return {std::max(0.0f, offsets.z - offsets.x), std::max(0.0f, offsets.w - offsets.y)};
 }
 
 // -- Event wiring (mouse interaction) ------------------------------------------
@@ -111,14 +127,23 @@ void WidgetNode::paintWidgets(Node& widgetRoot, const glm::vec2 framebufferSize,
 /// `parentRect`, paints them, then descends. Non-widget containers are
 /// traversed transparently so widgets nested inside plain nodes still paint
 /// (laid out against the nearest ancestor widget's rect).
+///
+/// LayoutGroups are skipped for the per-child re-layout: they position their
+/// children themselves inside their own layout pass (child anchors are
+/// ignored), and re-running the anchor layout here would clobber the
+/// arranged rects.
 void WidgetNode::paintWidgetChildren(Node& node, const UIRect& parentRect, UIBatch& batch) {
+    const auto* nodeWidget = dynamic_cast<const WidgetNode*>(&node);
+    const bool parentArrangesChildren = nodeWidget != nullptr && nodeWidget->positionsChildren();
+
     node.forEachChild(
         [&](Node& child) {
             if (auto* widget = dynamic_cast<WidgetNode*>(&child)) {
                 // Widgets laid out by an ancestor's layout() pass are already
                 // correct; re-running is idempotent and covers widgets whose
                 // ancestors skip layout (non-widget containers).
-                widget->layout(parentRect);
+                if (!parentArrangesChildren)
+                    widget->layout(parentRect);
                 if (widget->visible)
                     widget->onPaint(batch);
                 paintWidgetChildren(*widget, widget->rect, batch);
@@ -183,6 +208,14 @@ void Label::onPaint(UIBatch& batch) {
         return;
     const float scale = fontSize / usedFont->pixelHeight();
     batch.addText(*usedFont, text, {rect.x, rect.y}, textColor, scale);
+}
+
+glm::vec2 Label::preferredSize() const {
+    const Font* usedFont = font.get();
+    if (usedFont == nullptr || !usedFont->valid() || text.empty())
+        return WidgetNode::preferredSize(); // no measurable font: offsets size
+    const float scale = fontSize / usedFont->pixelHeight();
+    return {usedFont->textWidth(text, scale), fontSize};
 }
 
 // -- Button ---------------------------------------------------------------------

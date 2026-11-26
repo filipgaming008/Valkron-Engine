@@ -17,7 +17,7 @@ class Node;
 class SceneManager;
 class PhysicsWorld;
 class Editor;
-class EngineContext;
+struct EngineContext;
 struct WindowConfig;
 
 struct VLK_API AppConfig {

@@ -19,6 +19,7 @@
 #include "vlk/Audio/AudioDevice.hpp"
 #include "vlk/Audio/AudioSourceNode.hpp"
 #include "vlk/UI/Widget.hpp"
+#include "vlk/UI/Containers.hpp"
 #include "vlk/Render/Camera.hpp"
 #include "vlk/Render/MeshNode.hpp"
 #include "vlk/Render/Renderer.hpp"
@@ -127,6 +128,9 @@ int Application::run() {
     registerNodeType<Slider>();
     registerNodeType<ProgressBar>();
     registerNodeType<Label>();
+    registerNodeType<VBox>();
+    registerNodeType<HBox>();
+    registerNodeType<Grid>();
     registerScriptType<LuaScript>();
 
     // Scripts reach engine systems through the process-wide host context.

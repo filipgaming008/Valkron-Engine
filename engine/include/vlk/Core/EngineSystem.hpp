@@ -4,7 +4,7 @@
 
 namespace vlk {
 
-class EngineContext;
+struct EngineContext;
 
 /// Lifecycle contract for engine subsystems. Application composes systems in
 /// an ordered list and drives them from the main loop, replacing hand-wired

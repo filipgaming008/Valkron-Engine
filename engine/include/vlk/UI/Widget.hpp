@@ -54,7 +54,23 @@ public:
     UIRect rect;
 
     /// Recomputes rect from (parentRect or screen) then lays out children.
+    /// Template method: the rect math above is fixed, and children are
+    /// arranged through the virtual arrangeChildren hook (LayoutGroup
+    /// overrides it — see Containers.hpp).
     void layout(const UIRect& parentRect);
+
+    /// Arranges this widget's children within its CURRENT rect, without
+    /// recomputing rect from anchors/offsets. LayoutGroup calls this after
+    /// assigning a child's rect directly, so a nested container arranges
+    /// inside its assigned slot instead of re-deriving its own rect.
+    void layoutChildren();
+
+    /// Natural content size in px. The default is the widget's offsets span
+    /// (the size implied by its offsets, i.e. the absolute-positioning size).
+    /// Widgets with intrinsic content override it — Label measures its text;
+    /// containers sum/stack their children. LayoutGroup resolves Hug children
+    /// to preferredSize and measures itself with it when IT is a Hug child.
+    virtual glm::vec2 preferredSize() const;
 
     // -- State -----------------------------------------------------------------
     glm::vec4 color{0.25f, 0.27f, 0.33f, 1.0f};
@@ -107,6 +123,20 @@ public:
 protected:
     void onStart() override;
     void onDestroy() override;
+
+    /// Arranges widget children within `contentRect` (this widget's rect
+    /// after layout()). The default runs the anchors+offsets pass: children
+    /// position themselves from their own anchors against this rect.
+    /// LayoutGroup overrides it to position children sequentially — in that
+    /// case the children's own anchors are ignored (documented in
+    /// Containers.hpp).
+    virtual void arrangeChildren(const UIRect& contentRect);
+
+    /// True when this widget positions its widget children itself (their own
+    /// anchors are ignored by the layout pass). The paint traversal skips the
+    /// per-child anchor re-layout for such containers' children, so arranged
+    /// rects survive the frame.
+    virtual bool positionsChildren() const { return false; }
 
     virtual void onFocusChanged() {}
 
@@ -242,6 +272,10 @@ public:
     std::shared_ptr<Font> font;
 
     void onPaint(UIBatch& batch) override;
+    /// Text extents when a font is set (advance width at fontSize, height =
+    /// fontSize); falls back to the offsets-derived size otherwise (the
+    /// paint-time batch font is not reachable from a const sizing query).
+    glm::vec2 preferredSize() const override;
 
     void vlkSerializeProperties(Serializer& s) override {
         TransformNode::vlkSerializeProperties(s);
